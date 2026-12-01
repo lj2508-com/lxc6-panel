@@ -48,6 +48,11 @@ ip -6 route | grep -q "dev eth0 proto kernel" && echo "A 类：需要插件" || 
 - **完整生命周期**：创建 → 改配置（内存热生效、磁盘扩容）→ 启停 → 删除
 - **CLI 与 Web 双入口**：共用同一插件与配置，状态一致
 - **轻量监控**：CPU/内存/磁盘/负载/服务状态/网络，采集耗时 ~0ms（缓存命中）
+- **三态主题**：自适应（跟随系统）/ 白天 / 黑夜，选择本地保存，刷新不丢
+- **中英双语**：中文 / English / 跟随浏览器，可随时切换，动态文案也会翻译
+- **网页终端**：浏览器里直接进容器 shell，走 `lxc-attach`，不依赖容器内 sshd
+- **容器 SSH**：可选安装 openssh，一键启用/停止，密码可生成、重置、复制
+- **账号密码登录**：支持账号密码登录（PBKDF2 加盐），也可继续用 token 访问，二者可并存
 
 ## 界面
 
@@ -68,6 +73,84 @@ CPU（含实时曲线）、内存、Swap、磁盘、负载、服务状态、网�
 在用 / 已注册待用 / 未注册一目了然，可看到下一个可用地址。
 
 ![地址分配](docs/screenshots/03-addresses.png)
+
+### 主题 —— 自适应 / 白天 / 黑夜
+
+顶栏右侧三态切换；「自适应」跟随系统深浅色。选择存在浏览器本地，刷新后保持。
+
+| 白天 | 黑夜 |
+|---|---|
+| ![白天](docs/screenshots/10-overview-light.png) | ![黑夜](docs/screenshots/11-overview-dark.png) |
+
+容器列表在两种主题下同样清晰：
+
+![容器-白天](docs/screenshots/13-containers-light.png)
+
+### 中英双语 —— 自动识别浏览器语言
+
+顶栏语言选择：**自动 / 中文 / English**。选「自动」时按浏览器 `navigator.language` 决定。
+
+- 静态文案、按钮、表头、提示全部翻译
+- 动态文案也翻译：`在线 6 天 9 小时` → `up 6d 9h`、`2/2 运行中` → `2/2 running`
+- 切换后立即生效，无需刷新；切回中文精确还原原文
+
+### 容器详情 —— 密码 / SSH / 终端
+
+每行展开后可看到 IPv6、内存、磁盘、端口，以及 **root 密码（只给复制按钮，不显示明文）**、SSH 服务状态、进入终端按钮。
+
+![登录](docs/screenshots/15-login.png)
+
+---
+
+## WebSSH 网页终端
+
+不用装 SSH、不用开端口，在浏览器里直接操作容器 shell。
+
+- 原理：面板（宿主）→ `lxc-attach` → 容器 `/bin/sh`，由宿主给分配一个 pty
+- 前端：xterm.js（已内嵌进二进制，**离线可用**）
+- 后端：手写 RFC6455 WebSocket + `script -qfec` 提供真实 TTY，零第三方 Go 依赖
+- 鉴权：复用面板 token / 会话 Cookie，未登录无法连接
+- 前提：容器处于 **RUNNING**（`lxc-attach` 只能进运行中的容器）
+
+![WebSSH 终端](docs/screenshots/09-terminal.png)
+
+> 终端里是**容器的 root**，不是宿主的 root —— 误操作只影响该容器。
+
+## 容器 SSH（可选）
+
+需要从外部 `ssh` 客户端连接容器时使用。
+
+- 面板「安装 SSH」→ 容器内 `apk add openssh`，配置 `PermitRootLogin yes`、`PasswordAuthentication yes`
+- 自动生成 host key，写入 `/etc/inittab` 实现容器重启后自动拉起
+- 若容器还没有 root 密码，会自动生成一个并显示复制按钮
+
+连接方式（**IPv6 必须加方括号**）：
+
+```bash
+ssh root@2a0c:8fc0:6494::10                 # 默认 22 端口
+ssh -p 22 root@[2a0c:8fc0:6494::10]         # 指定端口要方括号
+```
+
+> ⚠️ 容器 IPv6 是公网直通的，装好 SSH 后 22 端口对全网开放。密码是 16 位随机串，但仍建议按需开启、或用密钥登录。
+
+## 账号密码登录
+
+首次打开面板可以只用 token 访问；设置账号密码后改用账号密码登录。
+
+| 情况 | 行为 |
+|---|---|
+| 已设账号密码 | 打开页面弹登录框；顶栏显示 `账号 xxx · 修改密码 · 退出` |
+| 未设账号密码 | 用 `?t=token` 访问，并提示「设置账号密码」（可稍后再说） |
+| 忘记密码 | 服务器上删掉 `/etc/webmgr.conf` 里 `PASSWORD_HASH` 一行 → 重启 → 用 token 进去重设 |
+| 脚本 / CLI | token 始终可用，不受账号密码影响 |
+
+安全实现：
+
+- 密码存 **PBKDF2-HMAC-SHA256**（12 万次迭代 + 16 字节随机盐），配置文件里没有明文
+- 会话是 **HMAC-SHA256 签名 Cookie**（HttpOnly，30 天），无服务端会话表
+- 登录失败延迟 400ms，降低暴力破解速度
+- 删除账号密码后，旧的会话 Cookie 立即失效
+- `/etc/webmgr.conf` 权限 600
 
 ---
 
@@ -295,12 +378,16 @@ git push
 ├── main.go            HTTP 服务、采集、路由
 ├── settings.go        配置解析
 ├── plugin.go          插件调用层
-├── create.go          容器创建
+├── create.go          容器创建（含 procps 自动安装）
 ├── config.go          容器配置读写
 ├── delete.go          容器删除
+├── auth.go            账号密码登录（PBKDF2 + 会话 Cookie）
+├── passwd.go          容器 root 密码生成/重置
+├── ssh.go             容器内 openssh 安装/启停
+├── term.go            WebSSH（手写 WebSocket + pty）
 ├── setup.go           setup / service 子命令
 ├── boot.go            开机自启
-├── web/index.html     前端（内嵌）
+├── web/index.html     前端（内嵌，含主题/双语/xterm）
 ├── plugins/ndp-proxy  网络插件示例
 ├── cli/lxc6.sh        Bash CLI
 ├── examples/          配置示例

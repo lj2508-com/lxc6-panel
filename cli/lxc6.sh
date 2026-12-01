@@ -8,6 +8,7 @@
 #   lxc6 start|stop|restart <名字>
 #   lxc6 set <名字> [选项]        调整配置
 #   lxc6 info <名字>              查看详情
+#   lxc6 passwd <名字> [新密码]   查看 / 生成 / 设置 root 登录密码
 #   lxc6 addr                     查看 IPv6 地址分配
 #   lxc6 status                   宿主与容器总览
 #   lxc6 setup                    首次初始化（网桥 / 转发 / 可选 NDP）
@@ -422,6 +423,58 @@ cmd_del(){
   ok "容器 $n 已删除"
 }
 
+# ---------- root 密码 ----------
+gen_password(){ tr -dc 'abcdefghijkmnpqrstuvwxyz23456789ABCDEFGHJKLMNPQRSTUVWXYZ' </dev/urandom | head -c 16; }
+
+# apply_password <名字> <密码>：运行中走 lxc-attach，已停止则临时挂载镜像 chroot
+apply_password(){
+  local n="$1" pw="$2"
+  local meta="$LXCDIR/$n/webmgr.meta"
+  if [ "$(lxc-info -n "$n" -sH 2>/dev/null)" = "RUNNING" ]; then
+    printf 'root:%s\n' "$pw" | lxc-attach -n "$n" -- chpasswd 2>/dev/null || die "在运行中的容器里设置密码失败"
+  else
+    local rootfs="$LXCDIR/$n/rootfs" raw="$LXCDIR/$n/rootfs.raw"
+    [ -f "$raw" ] || die "镜像不存在: $raw"
+    mountpoint -q "$rootfs" && umount "$rootfs" 2>/dev/null
+    mkdir -p "$rootfs"
+    mount -o loop "$raw" "$rootfs" || die "挂载镜像失败"
+    printf 'root:%s\n' "$pw" | chroot "$rootfs" chpasswd 2>/dev/null || { umount "$rootfs"; die "chroot 设置密码失败"; }
+    umount "$rootfs" 2>/dev/null
+  fi
+  { echo "# webmgr 容器元数据，请勿手动修改"; echo "PASSWORD=$pw"; } > "$meta"
+  chmod 600 "$meta"
+}
+
+cmd_passwd(){
+  local n="${1:-}"; [ -n "$n" ] || die "用法: lxc6 passwd <名字> [新密码]"
+  ct_exists "$n" || die "容器不存在: $n"
+  local meta="$LXCDIR/$n/webmgr.meta"
+  local cur=""; [ -f "$meta" ] && cur=$(sed -n 's/^PASSWORD=//p' "$meta" | head -1)
+
+  if [ $# -ge 2 ]; then
+    apply_password "$n" "$2"
+    echo
+    ok "已设置 $n 的 root 密码"
+    printf '  %s\n' "$2"
+    return
+  fi
+
+  local pw="$cur"
+  if [ -z "$pw" ]; then
+    pw=$(gen_password)
+    apply_password "$n" "$pw"
+    info "为 $n 生成了 root 密码"
+  else
+    info "$n 的 root 密码"
+  fi
+  echo
+  printf '  %s%s%s\n' "$C_G" "$pw" "$C_N"
+  echo
+  printf '  登录: lxc-console -n %s   （用户名 root）\n' "$n"
+  printf '  重设: lxc6 passwd %s <新密码>\n' "$n"
+  echo
+}
+
 cmd_set(){
   need_root
   local n="${1:-}"; shift 2>/dev/null || true
@@ -616,7 +669,7 @@ EOF
   echo "    访问: http://$(hostname -I | awk '{print $1}'):${p:-8099}/"
 }
 
-cmd_help(){ sed -n '3,26p' "$0" | sed 's/^# \{0,1\}//'; }
+cmd_help(){ sed -n '3,27p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # ---------- 入口 ----------
 [ $# -eq 0 ] && { cmd_help; exit 0; }
@@ -631,6 +684,7 @@ case "$CMD" in
   restart)            cmd_restart "$@" ;;
   del|remove|rm)      cmd_del "$@" ;;
   set|edit)           cmd_set "$@" ;;
+  passwd|pw)          cmd_passwd "$@" ;;
   status|st)          cmd_status ;;
   setup|init)         cmd_setup ;;
   web|panel)          cmd_web "$@" ;;

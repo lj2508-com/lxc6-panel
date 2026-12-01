@@ -1,4 +1,3 @@
-TITLE=webmgr 控制台
 # webmgr 配置文件
 # 语法：KEY=VALUE，以 # 开头的行为注释；不写的键使用内置默认值
 # 修改后需 systemctl restart webmgr

@@ -13,6 +13,9 @@ type Settings struct {
 	Title           string
 	Listen          string
 	Token           string
+	Username        string
+	PasswordHash    string
+	SessionSecret   string
 	LXCDir          string
 	NDPConf         string
 	Bridge          string   // 容器网桥名
@@ -74,6 +77,12 @@ func loadSettings(path string) error {
 			cfg.Listen = v
 		case "TOKEN":
 			cfg.Token = v
+		case "USERNAME":
+			cfg.Username = v
+		case "PASSWORD_HASH":
+			cfg.PasswordHash = v
+		case "SESSION_SECRET":
+			cfg.SessionSecret = v
 		case "LXCDIR":
 			cfg.LXCDir = v
 		case "NDPCONF":

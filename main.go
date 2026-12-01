@@ -128,6 +128,9 @@ type Container struct {
 	Config    string   `json:"config"`
 	Rootfs    string   `json:"rootfs"`
 	Registered bool    `json:"registered"`
+	Password  string   `json:"-"` // 不在列表接口里下发，按需通过 /api/container/passwd 取
+	PassSet   bool     `json:"pass_set"`
+	SSH       bool     `json:"ssh"`
 }
 
 type NetInfo struct {
@@ -385,6 +388,11 @@ func collectOne(name string) Container {
 	}
 	cfgTxt := readFile(c.Config)
 	c.Autostart = strings.Contains(cfgTxt, "lxc.start.auto = 1")
+	if pw := readContainerPassword(name); pw != "" {
+		c.Password = pw
+		c.PassSet = true
+	}
+	c.SSH = containerSSH(name)
 
 	if st := runShort(3*time.Second, "lxc-info", "-n", name, "-sH"); st != "" {
 		c.State = st
@@ -897,6 +905,10 @@ func collectAll() Stats {
 }
 
 func authOK(r *http.Request) bool {
+	return authOKEx(r)
+}
+
+func authOKLegacy(r *http.Request) bool {
 	if *token == "" {
 		return true
 	}
@@ -1073,6 +1085,57 @@ func main() {
 		handleConfig(w, r)
 	})
 
+	mux.HandleFunc("/api/container/passwd", func(w http.ResponseWriter, r *http.Request) {
+		if !authOK(r) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"unauthorized"}`))
+			return
+		}
+		handlePasswd(w, r)
+		invalidateCache()
+	})
+
+	// —— 登录认证 ——
+	mux.HandleFunc("/api/auth/status", handleAuthStatus)
+	mux.HandleFunc("/api/auth/login", handleAuthLogin)
+	mux.HandleFunc("/api/auth/logout", handleAuthLogout)
+	mux.HandleFunc("/api/auth/setup", func(w http.ResponseWriter, r *http.Request) {
+		// 未设置时：需要有访问权（token 或会话）才能设置；已设置时必须已登录
+		if passwordSet() && !loggedIn(r) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"请先登录"}`))
+			return
+		}
+		if !passwordSet() && *token != "" && !authOKEx(r) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"unauthorized"}`))
+			return
+		}
+		handleAuthSetup(w, r)
+	})
+	// WebSSH：浏览器内直接进容器 shell（走 WebSocket）
+	mux.HandleFunc("/api/ws/term", func(w http.ResponseWriter, r *http.Request) {
+		if !authOK(r) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		handleWSTerm(w, r)
+	})
+
+	// 在容器内安装/卸载 SSH 服务
+	mux.HandleFunc("/api/container/ssh", func(w http.ResponseWriter, r *http.Request) {
+		if !authOK(r) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"unauthorized"}`))
+			return
+		}
+		handleSSH(w, r)
+		invalidateCache()
+	})
 	mux.HandleFunc("/api/container/delete", func(w http.ResponseWriter, r *http.Request) {
 		if !authOK(r) {
 			w.Header().Set("Content-Type", "application/json")
@@ -1101,6 +1164,17 @@ func main() {
 	})
 
 	srv := &http.Server{Addr: *listenAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	// 会话密钥：首次启动自动生成并写入配置（用于登录 Cookie 签名）
+	if err := ensureSessionSecret(); err != nil {
+		log.Printf("生成会话密钥失败（登录会话将不可用）: %v", err)
+	}
+	if passwordSet() {
+		log.Printf("认证方式: 账号密码（用户名 %s），token 仍可用于脚本/CLI", cfg.Username)
+	} else if *token != "" {
+		log.Printf("认证方式: token（建议在面板里设置账号密码）")
+	} else {
+		log.Printf("警告: 既没有 token 也没有账号密码，面板处于无认证状态")
+	}
 	log.Printf("webmgr %s 启动: http://%s (token_enabled=%v)", version, *listenAddr, *token != "")
 	if !cfgInitialized() {
 		log.Printf("检测到尚未初始化 —— 请用浏览器打开 http://%s/ 完成向导", *listenAddr)

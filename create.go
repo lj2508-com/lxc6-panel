@@ -34,6 +34,8 @@ type createReq struct {
 	DiskMB   int    `json:"disk_mb"`   // 磁盘上限
 	Start    bool   `json:"start"`     // 创建后是否启动
 	Autostart bool  `json:"autostart"` // 是否开机自启
+	SetPassword bool `json:"set_password"` // 是否生成 root 登录密码
+	SSH         bool `json:"ssh"`          // 是否安装 SSH 服务（openssh）
 }
 
 type createResp struct {
@@ -43,6 +45,7 @@ type createResp struct {
 	Name    string   `json:"name,omitempty"`
 	IPv6    string   `json:"ipv6,omitempty"`
 	Steps   []string `json:"steps,omitempty"`
+	Password string  `json:"password,omitempty"`
 }
 
 // 计算下一个可用地址后缀
@@ -300,9 +303,29 @@ func handleCreate(w http.ResponseWriter, r *http.Request) {
 	_ = os.WriteFile(filepath.Join(rootfs, "etc/resolv.conf"),
 		[]byte("nameserver 2606:4700:4700::1111\nnameserver 2001:4860:4860::8888\n"), 0644)
 
+	// 4.5) 设置 root 密码（此时 rootfs 已挂载，直接 chroot 写入）
+	var newPass string
+	if req.SetPassword {
+		steps = append(steps, "设置 root 登录密码")
+		newPass = genPassword()
+		if msg, err := chrootSetPassword(rootfs, newPass); err != nil {
+			steps = append(steps, "设置密码失败: "+msg)
+			newPass = ""
+		}
+	}
+
 	// 5) 卸载（随后由 LXC 自行挂载）
 	steps = append(steps, "卸载镜像")
 	runShort(15*time.Second, "umount", rootfs)
+
+	// 5.5) 保存密码到容器元数据
+	if newPass != "" {
+		if err := saveContainerPassword(req.Name, newPass); err != nil {
+			steps = append(steps, "密码保存失败: "+err.Error())
+		} else {
+			steps = append(steps, "密码已记录到 webmgr.meta")
+		}
+	}
 
 	// 6) 写 LXC 配置
 	steps = append(steps, "生成 LXC 配置")
@@ -355,6 +378,40 @@ lxc.start.auto = %d
 		}
 	}
 
+	// 8.2) 安装 procps：让容器里的 free/top 显示容器视角的内存，而不是宿主的
+	// （Alpine 自带的 free 来自 busybox，用 sysinfo() 读宿主内存，会绕过 lxcfs）
+	procMsg := ""
+	if req.Start {
+		steps = append(steps, "安装 procps（容器视角的 free/top）")
+		if out, e := attach(req.Name, 180*time.Second, "apk add --no-cache procps 2>&1 | tail -2"); e != nil {
+			steps = append(steps, "procps 安装失败（不影响使用）: "+firstLine(out))
+			procMsg = "procps 未安装（free 会显示宿主内存）"
+		} else {
+			steps = append(steps, "procps 已安装")
+		}
+	}
+
+	// 8.5) 可选安装 SSH（需要容器运行中）
+	sshMsg := ""
+	if req.SSH {
+		if !req.Start {
+			steps = append(steps, "跳过 SSH 安装（容器未启动）")
+			sshMsg = "SSH 未安装：容器未启动，可稍后在面板里安装"
+		} else {
+			steps = append(steps, "安装 SSH 服务（openssh）")
+			stSteps, spass, serr := installSSH(req.Name)
+			steps = append(steps, stSteps...)
+			if serr != nil {
+				sshMsg = "SSH 安装失败: " + serr.Error()
+			} else {
+				sshMsg = "SSH 已启用（端口 22）"
+				if newPass == "" && spass != "" {
+					newPass = spass
+				}
+			}
+		}
+	}
+
 	// 清缓存（延迟二次清理，避免后台刷新把旧数据写回）
 	invalidateCache()
 
@@ -365,8 +422,17 @@ lxc.start.auto = %d
 	if pluginMsg != "" {
 		msg += "；" + pluginMsg
 	}
+	if sshMsg != "" {
+		msg += "；" + sshMsg
+	}
+	if procMsg != "" {
+		msg += "；" + procMsg
+	}
+	if newPass != "" {
+		msg += "；root 密码 " + newPass
+	}
 	_ = json.NewEncoder(w).Encode(createResp{
-		OK: true, Message: msg, Name: req.Name, IPv6: addr, Steps: steps,
+		OK: true, Message: msg, Name: req.Name, IPv6: addr, Steps: steps, Password: newPass,
 	})
 }
 
@@ -384,3 +450,15 @@ func nextFreeSuffixForView() string {
 }
 
 var _ = math.Round
+
+// firstLine 取输出的第一行，用于步骤日志里简短提示
+func firstLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	if len(s) > 120 {
+		s = s[:120] + "…"
+	}
+	return s
+}

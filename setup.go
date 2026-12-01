@@ -173,6 +173,15 @@ func writeConf() error {
 	b.WriteString("# webmgr 配置（由 webmgr setup 生成）\n")
 	fmt.Fprintf(&b, "LISTEN=%s\n", cfg.Listen)
 	fmt.Fprintf(&b, "TOKEN=%s\n", cfg.Token)
+	if cfg.Username != "" {
+		fmt.Fprintf(&b, "USERNAME=%s\n", cfg.Username)
+	}
+	if cfg.PasswordHash != "" {
+		fmt.Fprintf(&b, "PASSWORD_HASH=%s\n", cfg.PasswordHash)
+	}
+	if cfg.SessionSecret != "" {
+		fmt.Fprintf(&b, "SESSION_SECRET=%s\n", cfg.SessionSecret)
+	}
 	fmt.Fprintf(&b, "LXCDIR=%s\n", cfg.LXCDir)
 	fmt.Fprintf(&b, "BRIDGE=%s\n", cfg.Bridge)
 	fmt.Fprintf(&b, "CONTAINER_GATEWAY=%s\n", cfg.ContainerGW)
