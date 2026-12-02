@@ -26,6 +26,10 @@ type ctrConfig struct {
 	Autostart  bool     `json:"autostart"`
 	IPv6       []string `json:"ipv6"`
 	SwapsOff   bool     `json:"swap_off"`
+	SwapMB     int      `json:"swap_mb"`     // 虚拟内存上限，0 = 不给 swap
+	CPUPct     int      `json:"cpu_pct"`     // CPU 限制，100 = 1 核，0 = 不限
+	NetTxKbps  int      `json:"net_tx_kbps"` // 上行限速 kbit/s，0 = 不限
+	NetRxKbps  int      `json:"net_rx_kbps"` // 下行限速 kbit/s，0 = 不限
 	ConfigPath string   `json:"config_path"`
 }
 
@@ -33,6 +37,8 @@ var (
 	reMemMax = regexp.MustCompile(`(?m)^\s*lxc\.cgroup2\.memory\.max\s*=\s*(\d+)\s*$`)
 	rePids   = regexp.MustCompile(`(?m)^\s*lxc\.cgroup2\.pids\.max\s*=\s*(\d+)\s*$`)
 	reAuto   = regexp.MustCompile(`(?m)^\s*lxc\.start\.auto\s*=\s*(\d+)\s*$`)
+	reSwap   = regexp.MustCompile(`(?m)^\s*lxc\.cgroup2\.memory\.swap\.max\s*=\s*(\d+)\s*$`)
+	reCPU    = regexp.MustCompile(`(?m)^\s*lxc\.cgroup2\.cpu\.max\s*=\s*(.+?)\s*$`)
 )
 
 func readCtrConfig(name string) ctrConfig {
@@ -54,7 +60,23 @@ func readCtrConfig(name string) ctrConfig {
 	if m := reAuto.FindStringSubmatch(txt); len(m) == 2 {
 		c.Autostart = m[1] == "1"
 	}
-	c.SwapsOff = strings.Contains(txt, "lxc.cgroup2.memory.swap.max = 0")
+	if m := reSwap.FindStringSubmatch(txt); len(m) == 2 {
+		if nb, err := strconv.ParseUint(m[1], 10, 64); err == nil {
+			c.SwapMB = int(nb / 1024 / 1024)
+		}
+	}
+	c.SwapsOff = c.SwapMB == 0
+	if m := reCPU.FindStringSubmatch(txt); len(m) == 2 {
+		f := strings.Fields(strings.TrimSpace(m[1]))
+		if len(f) == 2 && f[0] != "max" {
+			if q, e1 := strconv.Atoi(f[0]); e1 == nil {
+				if p, e2 := strconv.Atoi(f[1]); e2 == nil && p > 0 {
+					c.CPUPct = q * 100 / p
+				}
+			}
+		}
+	}
+	c.NetTxKbps, c.NetRxKbps = netLimitOf(name)
 	c.IPv6 = configIPv6(name)
 	c.State = "STOPPED"
 	if st := runShort(3*time.Second, "lxc-info", "-n", name, "-sH"); st != "" {
@@ -136,6 +158,10 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		DiskMB    *int   `json:"disk_mb"`
 		PidsMax   *int   `json:"pids_max"`
 		Autostart *bool  `json:"autostart"`
+		SwapMB    *int   `json:"swap_mb"`
+		CPUPct    *int   `json:"cpu_pct"`
+		NetTxKbps *int   `json:"net_tx_kbps"`
+		NetRxKbps *int   `json:"net_rx_kbps"`
 	}
 	if err := json.Unmarshal(bodyBytes, &req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -168,6 +194,22 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 	if req.Autostart != nil {
 		autoOn = *req.Autostart
 	}
+	swapMB := cur.SwapMB
+	if req.SwapMB != nil {
+		swapMB = *req.SwapMB
+	}
+	cpuPct := cur.CPUPct
+	if req.CPUPct != nil {
+		cpuPct = *req.CPUPct
+	}
+	txNet := cur.NetTxKbps
+	if req.NetTxKbps != nil {
+		txNet = *req.NetTxKbps
+	}
+	rxNet := cur.NetRxKbps
+	if req.NetRxKbps != nil {
+		rxNet = *req.NetRxKbps
+	}
 
 	// ---- 校验 ----
 	if memMB < 32 || memMB > 1024 {
@@ -176,6 +218,36 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if pidsMax < 64 || pidsMax > 8192 {
 		fail(400, "最大进程数需在 64-8192 之间")
+		return
+	}
+	if swapMB < 0 {
+		fail(400, "虚拟内存不能为负")
+		return
+	}
+	if swapMB > 0 {
+		swapCap := memMB * 2
+		if swapCap > 2048 {
+			swapCap = 2048
+		}
+		if swapMB > swapCap {
+			fail(400, fmt.Sprintf("虚拟内存不能超过内存上限的 2 倍（最多 %d MB）", swapCap))
+			return
+		}
+	}
+	if cpuPct != 0 && (cpuPct < 10 || cpuPct > 400) {
+		fail(400, "CPU 限制需为 0（不限）或 10-400（100 = 1 核）")
+		return
+	}
+	if txNet < 0 || rxNet < 0 {
+		fail(400, "带宽不能为负")
+		return
+	}
+	if (txNet > 0 && (txNet < 64 || txNet > 1000000)) || (rxNet > 0 && (rxNet < 64 || rxNet > 1000000)) {
+		fail(400, "带宽需为 0（不限）或 64-1000000 kbit/s")
+		return
+	}
+	if (txNet > 0 || rxNet > 0) && !netLimitAvailable() {
+		fail(400, "系统缺少 tc 命令，无法做带宽限制（apt install iproute2）")
 		return
 	}
 	if diskMB < cur.DiskMB {
@@ -214,6 +286,15 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 	} else {
 		txt = strings.TrimRight(txt, "\n") + "\nlxc.cgroup2.pids.max = " + pidsStr + "\n"
 	}
+	// 虚拟内存（swap）
+	swapStr := strconv.Itoa(swapMB * 1024 * 1024)
+	txt = setConfLine(txt, reSwap, "lxc.cgroup2.memory.swap.max", swapStr)
+	// CPU 限额：0 = 不限（max）
+	cpuStr := "max 100000"
+	if cpuPct > 0 {
+		cpuStr = fmt.Sprintf("%d 100000", cpuPct*1000)
+	}
+	txt = setConfLine(txt, reCPU, "lxc.cgroup2.cpu.max", cpuStr)
 	autoVal := "0"
 	if autoOn {
 		autoVal = "1"
@@ -239,6 +320,20 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 	if pidsMax != cur.PidsMax {
 		changes = append(changes, fmt.Sprintf("最大进程数 %d → %d", cur.PidsMax, pidsMax))
 	}
+	if swapMB != cur.SwapMB {
+		if swapMB == 0 {
+			changes = append(changes, "虚拟内存：关闭")
+		} else {
+			changes = append(changes, fmt.Sprintf("虚拟内存 %d MB → %d MB", cur.SwapMB, swapMB))
+		}
+	}
+	if cpuPct != cur.CPUPct {
+		if cpuPct == 0 {
+			changes = append(changes, "CPU 限制：不限")
+		} else {
+			changes = append(changes, fmt.Sprintf("CPU 限制 %d%% → %d%%", cur.CPUPct, cpuPct))
+		}
+	}
 	if autoOn != cur.Autostart {
 		if autoOn {
 			changes = append(changes, "开机自启：关闭 → 开启")
@@ -261,6 +356,38 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 					liveApplied = append(liveApplied, "进程数上限已热生效")
 				}
 			}
+			if swapMB != cur.SwapMB {
+				out, err := runShortErr(5*time.Second, "sh", "-c", "echo "+swapStr+" > "+cg+"/memory.swap.max")
+				if err == nil {
+					liveApplied = append(liveApplied, "虚拟内存已热生效")
+				} else {
+					liveApplied = append(liveApplied, "虚拟内存热改失败（可能有 swap 正在使用，先调大再试）: "+firstLine(out))
+				}
+			}
+			if cpuPct != cur.CPUPct {
+				if out, err := runShortErr(5*time.Second, "sh", "-c", "echo \""+cpuStr+"\" > "+cg+"/cpu.max"); err == nil {
+					liveApplied = append(liveApplied, "CPU 限额已热生效")
+				} else {
+					liveApplied = append(liveApplied, "CPU 限额热改失败: "+firstLine(out))
+				}
+			}
+		}
+	}
+
+	// ---- 带宽限制 ----
+	// 运行中直接用 tc 挂上；停止时只存 meta，等容器启动时由启动流程重新挂
+	if txNet != cur.NetTxKbps || rxNet != cur.NetRxKbps {
+		if cur.State == "RUNNING" {
+			if msg, err := applyNetLimit(name, txNet, rxNet); err != nil {
+				changes = append(changes, "带宽限制失败: "+err.Error())
+			} else {
+				changes = append(changes, msg)
+			}
+		} else {
+			changes = append(changes, "带宽设置已保存（容器启动后生效）")
+		}
+		if e := saveNetLimit(name, txNet, rxNet); e != nil {
+			changes = append(changes, "带宽设置未持久化: "+e.Error())
 		}
 	}
 
@@ -295,6 +422,15 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		"ok": true, "changes": changes, "live": liveApplied, "config": newCfg,
 		"message": strings.Join(changes, "；"),
 	})
+}
+
+// setConfLine 把配置里某个 LXC 指令写成指定值；不存在则追加一行
+func setConfLine(txt string, re *regexp.Regexp, key, val string) string {
+	line := key + " = " + val
+	if re.MatchString(txt) {
+		return re.ReplaceAllString(txt, line)
+	}
+	return strings.TrimRight(txt, "\n") + "\n" + line + "\n"
 }
 
 // 简单校验：确保关键指令存在且格式正确

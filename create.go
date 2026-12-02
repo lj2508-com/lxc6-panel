@@ -31,6 +31,10 @@ type createReq struct {
 	Name     string `json:"name"`
 	Suffix   string `json:"suffix"`    // 例如 "11" 或 "::11"，或完整地址
 	MemMB    int    `json:"mem_mb"`    // 内存上限
+	SwapMB   int    `json:"swap_mb"`   // 虚拟内存（swap）上限，0 = 不给 swap
+	CPUPct   int    `json:"cpu_pct"`   // CPU 限制，100 = 1 核，0 = 不限
+	NetTxKbps int   `json:"net_tx_kbps"` // 上行限速 kbit/s，0 = 不限
+	NetRxKbps int   `json:"net_rx_kbps"` // 下行限速 kbit/s，0 = 不限
 	DiskMB   int    `json:"disk_mb"`   // 磁盘上限
 	Start    bool   `json:"start"`     // 创建后是否启动
 	Autostart bool  `json:"autostart"` // 是否开机自启
@@ -210,6 +214,46 @@ func handleCreate(w http.ResponseWriter, r *http.Request) {
 		fail(400, "内存需在 32-1024 MB 之间")
 		return
 	}
+	// 虚拟内存（swap）：0 = 不给；上限取内存上限的 2 倍，且不超过 2048 MB
+	if req.SwapMB < 0 {
+		req.SwapMB = 0
+	}
+	if req.SwapMB > 0 {
+		swapCap := req.MemMB * 2
+		if swapCap > 2048 {
+			swapCap = 2048
+		}
+		if req.SwapMB > swapCap {
+			fail(400, fmt.Sprintf("虚拟内存不能超过内存上限的 2 倍（最多 %d MB）", swapCap))
+			return
+		}
+	}
+	// CPU：0 = 不限；否则 10-400（100 = 1 核）
+	if req.CPUPct < 0 {
+		req.CPUPct = 0
+	}
+	if req.CPUPct != 0 && (req.CPUPct < 10 || req.CPUPct > 400) {
+		fail(400, "CPU 限制需为 0（不限）或 10-400（100 = 1 核）")
+		return
+	}
+	// 带宽：0 = 不限；否则 64-1000000 kbit/s
+	for _, v := range []struct {
+		val  int
+		name string
+	}{{req.NetTxKbps, "上行带宽"}, {req.NetRxKbps, "下行带宽"}} {
+		if v.val < 0 {
+			fail(400, v.name+"不能为负")
+			return
+		}
+		if v.val != 0 && (v.val < 64 || v.val > 1000000) {
+			fail(400, v.name+"需为 0（不限）或 64-1000000 kbit/s")
+			return
+		}
+	}
+	if (req.NetTxKbps > 0 || req.NetRxKbps > 0) && !netLimitAvailable() {
+		fail(400, "系统缺少 tc 命令，无法做带宽限制（apt install iproute2）")
+		return
+	}
 	if req.DiskMB <= 0 {
 		req.DiskMB = 500
 	}
@@ -333,6 +377,13 @@ func handleCreate(w http.ResponseWriter, r *http.Request) {
 	if req.Autostart {
 		autostart = 1
 	}
+
+	// 虚拟内存与 CPU 限额（写入 cgroup2）
+	swapBytes := req.SwapMB * 1024 * 1024
+	cpuMax := "max 100000"
+	if req.CPUPct > 0 {
+		cpuMax = fmt.Sprintf("%d 100000", req.CPUPct*1000)
+	}
 	cfgTxt := strings.NewReplacer(
 		"BRIDGE_NAME", cfg.Bridge,
 		"GW_ADDR", cfg.ContainerGW,
@@ -348,10 +399,11 @@ lxc.net.0.flags = up
 lxc.net.0.ipv6.address = %s/128
 lxc.net.0.ipv6.gateway = GW_ADDR
 lxc.cgroup2.memory.max = %d
-lxc.cgroup2.memory.swap.max = 0
+lxc.cgroup2.memory.swap.max = %d
+lxc.cgroup2.cpu.max = %s
 lxc.cgroup2.pids.max = 512
 lxc.start.auto = %d
-`, req.Name, raw, addr, req.MemMB*1024*1024, autostart))
+`, req.Name, raw, addr, req.MemMB*1024*1024, swapBytes, cpuMax, autostart))
 	if err := os.WriteFile(filepath.Join(dir, "config"), []byte(cfgTxt), 0644); err != nil {
 		fail(500, "写配置失败: "+err.Error())
 		return
@@ -375,6 +427,19 @@ lxc.start.auto = %d
 		if st := runShort(3*time.Second, "lxc-info", "-n", req.Name, "-sH"); st != "RUNNING" {
 			fail(500, "容器创建成功但启动失败: "+out)
 			return
+		}
+
+		// 带宽限制（tc 挂在宿主侧 veth 上）
+		if req.NetTxKbps > 0 || req.NetRxKbps > 0 {
+			steps = append(steps, "应用带宽限制")
+			if msg, err := applyNetLimit(req.Name, req.NetTxKbps, req.NetRxKbps); err != nil {
+				steps = append(steps, "带宽限制失败: "+err.Error())
+			} else {
+				steps = append(steps, msg)
+				if e := saveNetLimit(req.Name, req.NetTxKbps, req.NetRxKbps); e != nil {
+					steps = append(steps, "带宽设置未持久化: "+e.Error())
+				}
+			}
 		}
 	}
 
@@ -416,6 +481,15 @@ lxc.start.auto = %d
 	invalidateCache()
 
 	msg := fmt.Sprintf("容器 %s 创建成功，地址 %s，内存 %d MB，磁盘 %d MB", req.Name, addr, req.MemMB, req.DiskMB)
+	if req.SwapMB > 0 {
+		msg += fmt.Sprintf("，虚拟内存 %d MB", req.SwapMB)
+	}
+	if req.CPUPct > 0 {
+		msg += fmt.Sprintf("，CPU %d%%", req.CPUPct)
+	}
+	if req.NetTxKbps > 0 || req.NetRxKbps > 0 {
+		msg += fmt.Sprintf("，带宽 上行 %d / 下行 %d kbit/s", req.NetTxKbps, req.NetRxKbps)
+	}
 	if req.Start {
 		msg += "，已启动"
 	}

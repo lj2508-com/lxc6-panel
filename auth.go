@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -228,13 +229,25 @@ func handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusBadRequest, "请求格式错误")
 		return
 	}
+	ip := loginClientIP(r)
+	if sec := loginLockedFor(ip); sec > 0 {
+		fail(http.StatusTooManyRequests, fmt.Sprintf("尝试次数过多，请 %d 秒后再试", sec))
+		return
+	}
+
 	userOK := subtle.ConstantTimeCompare([]byte(req.Username), []byte(cfg.Username)) == 1
 	passOK := verifyPassword(req.Password, cfg.PasswordHash)
 	if !userOK || !passOK {
 		time.Sleep(400 * time.Millisecond) // 轻微延迟，降低暴力破解速度
+		if lock := loginRecordFail(ip); lock > 0 {
+			fail(http.StatusTooManyRequests,
+				fmt.Sprintf("连续失败 %d 次，已锁定 %d 秒", loginMaxFails, lock))
+			return
+		}
 		fail(http.StatusUnauthorized, "账号或密码不正确")
 		return
 	}
+	loginReset(ip)
 	if err := ensureSessionSecret(); err != nil {
 		fail(http.StatusInternalServerError, "生成会话密钥失败: "+err.Error())
 		return
@@ -303,4 +316,128 @@ func handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	setSessionCookie(w, r)
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "message": "账号密码已保存，下次访问需用它登录", "username": u})
+}
+
+
+// ---------------- 登录失败限速 ----------------
+//
+// 规则：同一 IP 在 loginWindow 内失败达到 loginMaxFails 次即锁定，
+// 之后每次继续失败锁定时长翻倍（上限 loginMaxLock）。
+// 登录成功立刻清零。目的是挡住暴力猜密码，同时不误伤正常用户。
+
+const (
+	loginMaxFails = 5                // 允许的连续失败次数
+	loginWindow   = 10 * time.Minute // 计数窗口
+	loginBaseLock = 60 * time.Second // 首次锁定时长
+	loginMaxLock  = 15 * time.Minute // 最长锁定
+)
+
+type loginState struct {
+	fails   int
+	firstAt time.Time
+	lockTo  time.Time // 锁定到这个时刻
+	locks   int       // 已被锁定过几次（用于翻倍）
+	lastAt  time.Time
+}
+
+var (
+	loginMu    sync.Mutex
+	loginState_ = map[string]*loginState{}
+)
+
+// loginClientIP 取客户端地址（直连场景用 RemoteAddr；去掉端口）
+func loginClientIP(r *http.Request) string {
+	addr := r.RemoteAddr
+	if i := strings.LastIndexByte(addr, ':'); i > 0 {
+		// 注意 IPv6 带方括号的情况：[::1]:1234
+		if strings.HasPrefix(addr, "[") {
+			if j := strings.LastIndex(addr, "]"); j > 0 {
+				addr = strings.TrimSuffix(addr[1:j], "]")
+			}
+		} else {
+			addr = addr[:i]
+		}
+	}
+	addr = strings.Trim(addr, "[]")
+	if addr == "" {
+		addr = "unknown"
+	}
+	return addr
+}
+
+// loginLockedFor 返回还要锁多少秒；0 表示没锁
+func loginLockedFor(ip string) int {
+	loginMu.Lock()
+	defer loginMu.Unlock()
+	if st, ok := loginState_[ip]; ok {
+		if d := time.Until(st.lockTo); d > 0 {
+			return int(d.Seconds()) + 1
+		}
+	}
+	return 0
+}
+
+// loginRecordFail 记录一次失败，返回本次应等待的秒数（0 = 还没锁）
+func loginRecordFail(ip string) int {
+	loginMu.Lock()
+	defer loginMu.Unlock()
+
+	now := time.Now()
+	st, ok := loginState_[ip]
+	if !ok {
+		st = &loginState{firstAt: now}
+		loginState_[ip] = st
+	}
+	// 窗口过期则重新计数
+	if now.Sub(st.firstAt) > loginWindow {
+		st.fails = 0
+		st.firstAt = now
+	}
+	st.fails++
+	st.lastAt = now
+
+	if st.fails >= loginMaxFails {
+		st.locks++
+		lock := loginBaseLock
+		for i := 1; i < st.locks; i++ {
+			lock *= 2
+			if lock >= loginMaxLock {
+				lock = loginMaxLock
+				break
+			}
+		}
+		st.lockTo = now.Add(lock)
+		st.fails = 0
+		st.firstAt = now
+		return int(lock.Seconds())
+	}
+	return 0
+}
+
+// loginReset 登录成功后清掉记录
+func loginReset(ip string) {
+	loginMu.Lock()
+	delete(loginState_, ip)
+	loginMu.Unlock()
+}
+
+// loginCleanup 定期清理过期记录，避免 map 无限增长
+func loginCleanup() {
+	loginMu.Lock()
+	defer loginMu.Unlock()
+	now := time.Now()
+	for ip, st := range loginState_ {
+		if now.Sub(st.lastAt) > 24*time.Hour && now.After(st.lockTo) {
+			delete(loginState_, ip)
+		}
+	}
+}
+
+func init() {
+	go func() {
+		for {
+			time.Sleep(time.Hour)
+			loginCleanup()
+		}
+	}()
 }

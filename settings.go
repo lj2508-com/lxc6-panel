@@ -16,6 +16,9 @@ type Settings struct {
 	Username        string
 	PasswordHash    string
 	SessionSecret   string
+	AlertWebhook    string
+	AlertDiskPct    int
+	AlertMemPct     int
 	LXCDir          string
 	NDPConf         string
 	Bridge          string   // 容器网桥名
@@ -83,6 +86,16 @@ func loadSettings(path string) error {
 			cfg.PasswordHash = v
 		case "SESSION_SECRET":
 			cfg.SessionSecret = v
+		case "ALERT_WEBHOOK":
+			cfg.AlertWebhook = v
+		case "ALERT_DISK_PCT":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 100 {
+				cfg.AlertDiskPct = n
+			}
+		case "ALERT_MEM_PCT":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 100 {
+				cfg.AlertMemPct = n
+			}
 		case "LXCDIR":
 			cfg.LXCDir = v
 		case "NDPCONF":

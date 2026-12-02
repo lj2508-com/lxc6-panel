@@ -41,11 +41,12 @@ ip -6 route | grep -q "dev eth0 proto kernel" && echo "A 类：需要插件" || 
 
 ## 特性
 
-- **单二进制**：6.9 MB，前端资源 `go:embed` 内嵌，服务器无需 Go/Node/Python
+- **单二进制**：8.1 MB，前端资源 `go:embed` 内嵌，服务器无需 Go/Node/Python
 - **零安装脚本**：`webmgr setup` 一条命令完成初始化
 - **纯 IPv6 容器**：容器只有 IPv6 地址，可指定入口/出口
 - **插件化网络**：IPv6 打通方式做成插件，换服务商不用改代码
-- **完整生命周期**：创建 → 改配置（内存热生效、磁盘扩容）→ 启停 → 删除
+- **完整生命周期**：创建 → 改配置 → 启停 → 删除
+- **资源限制可调**：内存、**虚拟内存（swap）**、**CPU 配额**、**上下行带宽**，创建时设定，运行时也能改（前两项热生效）
 - **CLI 与 Web 双入口**：共用同一插件与配置，状态一致
 - **轻量监控**：CPU/内存/磁盘/负载/服务状态/网络，采集耗时 ~0ms（缓存命中）
 - **三态主题**：自适应（跟随系统）/ 白天 / 黑夜，选择本地保存，刷新不丢
@@ -53,6 +54,9 @@ ip -6 route | grep -q "dev eth0 proto kernel" && echo "A 类：需要插件" || 
 - **网页终端**：浏览器里直接进容器 shell，走 `lxc-attach`，不依赖容器内 sshd
 - **容器 SSH**：可选安装 openssh，一键启用/停止，密码可生成、重置、复制
 - **账号密码登录**：支持账号密码登录（PBKDF2 加盐），也可继续用 token 访问，二者可并存
+- **登录失败限速**：同 IP 10 分钟内失败 5 次锁 60 秒，继续失败逐次翻倍（上限 15 分钟）
+- **容器备份**：一键打包为 tar.gz 并可下载/删除；**运行中的容器用 `lxc-freeze` 冻结备份，不断连接**
+- **告警**：服务掉线 / 磁盘或内存紧张 / 单容器内存接近上限 / 容器 OOM，阈值可配置，支持 webhook
 
 ## 界面
 
@@ -151,6 +155,106 @@ ssh -p 22 root@[2a0c:8fc0:6494::10]         # 指定端口要方括号
 - 登录失败延迟 400ms，降低暴力破解速度
 - 删除账号密码后，旧的会话 Cookie 立即失效
 - `/etc/webmgr.conf` 权限 600
+
+---
+
+## 资源限制（内存 / 虚拟内存 / CPU / 带宽）
+
+容器默认只限内存和磁盘。这四项在**创建时**和**运行中**都能调：
+
+| 项 | 字段 | 写入位置 | 运行中生效 |
+|---|---|---|---|
+| 内存 | `mem_mb` | `lxc.cgroup2.memory.max` | ✅ 热生效 |
+| 虚拟内存 | `swap_mb` | `lxc.cgroup2.memory.swap.max` | ✅ 热生效 |
+| CPU | `cpu_pct`（100 = 1 核，0 = 不限） | `lxc.cgroup2.cpu.max` | ✅ 热生效 |
+| 上行带宽 | `net_tx_kbps` | 宿主 veth 的 ingress + `police` | ✅ 即时 |
+| 下行带宽 | `net_rx_kbps` | 宿主 veth 的 `root tbf` | ✅ 即时 |
+
+### 为什么要给容器开 swap
+
+宿主有 swap 时，容器默认是 **`memory.swap.max = 0`** —— 一点都用不了，内存一撞上限就被 **OOM kill**（进程直接被杀，不是变慢）。把这个值调大后，瞬时尖峰可以先落到宿主 swap，代理/服务不会断。
+
+```bash
+# 面板「编辑配置」里填「虚拟内存」即可，等价于：
+lxc.cgroup2.memory.swap.max = 67108864   # 64 MB
+```
+
+> 注意：容器里 `free -h` 仍显示 `Swap: 0B`。这是正常的——`memory.swap.max`
+> 限制的是「这个 cgroup 最多能用多少宿主 swap」，而不是给容器挂一块 swap 设备。
+> 保护是真实生效的，只是 `free` 看不到。
+
+### 带宽限制怎么做的
+
+不是 cgroup 功能，而是用 `tc` 挂在容器对应的**宿主 veth** 上：
+
+```bash
+# 下行（外网 → 容器）：宿主 veth 的 egress
+tc qdisc replace dev <veth> root tbf rate 1500kbit burst 32768 latency 50ms
+
+# 上行（容器 → 外网）：宿主 veth 的 ingress，超速丢包
+tc qdisc replace dev <veth> handle ffff: ingress
+tc filter replace dev <veth> parent ffff: protocol all u32 match u32 0 0 \
+  police rate 800kbit burst 32768 drop
+```
+
+- veth 名每次启动都会变（`vethXXXXXX`），面板通过容器内 `/sys/class/net/eth0/iflink`
+  反查宿主侧网卡，所以重建容器也能重新找到
+- 限制值存在容器的 `webmgr.meta` 里，容器启动后由启动流程自动重挂
+- 需要宿主装有 `tc`（`iproute2`，Debian 默认有）；没有时面板会直接拒绝并提示
+
+> ⚠️ 如果你绕过面板手动 `lxc-start`，带宽限制不会自动挂上 —— 用面板或 `webmgr boot` 启动即可。
+
+### 查看当前限制
+
+```bash
+lxc-cgroup -n <容器> memory.max        # 内存
+lxc-cgroup -n <容器> memory.swap.max   # 虚拟内存
+lxc-cgroup -n <容器> cpu.max           # CPU（"50000 100000" = 0.5 核）
+```
+
+---
+
+## 容器备份
+
+面板「容器详情 → 备份」可以：
+
+- **导出当前容器**为 `tar.gz`（含 config、磁盘镜像、元数据），存到 `/var/lib/webmgr/exports/`
+- **下载**已有备份、**删除**备份
+
+运行中的容器也能备份：面板会 `lxc-freeze` → 打包 → `lxc-unfreeze`。
+冻结期间进程不响应请求，但**TCP 连接不会被重置**，解冻后继续跑。
+
+> 备份文件不会自动清理，按需删除。想自动轮转可以自己加个 cron 删旧文件。
+
+---
+
+## 告警
+
+面板每 5 秒采集一次，顺带评估告警，顶部会出现红/黄条：
+
+| 告警 | 级别 | 条件 |
+|---|---|---|
+| 服务未运行 | crit | 非 `active`/`running`（未安装的跳过，`lxc-*` 容器 unit 也跳过） |
+| 磁盘紧张 | crit | 使用率 ≥ 阈值（默认 90%） |
+| 内存紧张 | warn | 使用率 ≥ 阈值（默认 90%） |
+| 单容器内存偏高 | warn | 容器内存 ≥ 85% 的 `memory.max`（在 OOM 之前提醒你） |
+| 容器 OOM | warn | cgroup `memory.events` 的 `oom_kill` > 0 |
+
+阈值可改（默认 90）：
+
+```ini
+# /etc/webmgr.conf
+ALERT_DISK_PCT=85
+ALERT_MEM_PCT=85
+ALERT_WEBHOOK=https://your-endpoint/hook   # 可选
+```
+
+webhook 只在**告警集合发生变化**时推送一次，避免刷屏。Payload：
+
+```json
+{"time":"2026-12-02T14:00:00+08:00","host":"myhost","count":1,
+ "alerts":[{"level":"crit","code":"svc:webmgr","msg":"服务 webmgr 未运行（inactive）"}]}
+```
 
 ---
 
@@ -323,6 +427,10 @@ DEFAULT_MEM_MB=192
 DEFAULT_DISK_MB=500
 SERVICES=docker,fail2ban,ssh
 DOCKER_CONTAINERS=
+# 告警（可选）
+ALERT_DISK_PCT=90            # 磁盘使用率阈值 %
+ALERT_MEM_PCT=90             # 内存使用率阈值 %
+ALERT_WEBHOOK=               # 告警变化时 POST 到这里
 ```
 
 完整字段见 [examples/webmgr.conf.example](examples/webmgr.conf.example)。
@@ -360,6 +468,9 @@ git push
 
 ## 安全须知
 
+- **登录失败限速**：同一 IP 10 分钟内失败 5 次锁定 60 秒，继续失败逐次翻倍（最长 15 分钟）；
+  锁定期间即使密码正确也会被拒。成功登录立即清零计数
+
 1. **务必设置 `TOKEN`**，否则任何能访问 8099 端口的人都能管理你的容器
 2. 更安全：只监听 `127.0.0.1`，通过 SSH 隧道访问
    ```bash
@@ -385,6 +496,7 @@ git push
 ├── passwd.go          容器 root 密码生成/重置
 ├── ssh.go             容器内 openssh 安装/启停
 ├── term.go            WebSSH（手写 WebSocket + pty）
+├── netlimit.go        带宽限制（tc 挂宿主 veth）
 ├── setup.go           setup / service 子命令
 ├── boot.go            开机自启
 ├── web/index.html     前端（内嵌，含主题/双语/xterm）

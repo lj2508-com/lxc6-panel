@@ -182,6 +182,15 @@ func writeConf() error {
 	if cfg.SessionSecret != "" {
 		fmt.Fprintf(&b, "SESSION_SECRET=%s\n", cfg.SessionSecret)
 	}
+	if cfg.AlertWebhook != "" {
+		fmt.Fprintf(&b, "ALERT_WEBHOOK=%s\n", cfg.AlertWebhook)
+	}
+	if cfg.AlertDiskPct > 0 {
+		fmt.Fprintf(&b, "ALERT_DISK_PCT=%d\n", cfg.AlertDiskPct)
+	}
+	if cfg.AlertMemPct > 0 {
+		fmt.Fprintf(&b, "ALERT_MEM_PCT=%d\n", cfg.AlertMemPct)
+	}
 	fmt.Fprintf(&b, "LXCDIR=%s\n", cfg.LXCDir)
 	fmt.Fprintf(&b, "BRIDGE=%s\n", cfg.Bridge)
 	fmt.Fprintf(&b, "CONTAINER_GATEWAY=%s\n", cfg.ContainerGW)

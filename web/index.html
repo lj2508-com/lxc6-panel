@@ -981,6 +981,30 @@ tr.flash td{animation:okFlash .9s ease-out}
           <div class="hint">稀疏镜像按实占算</div>
         </div>
       </div>
+      <div class="field-2">
+        <div class="field">
+          <label>虚拟内存 (MB)</label>
+          <input id="fSwap" type="number" value="0" min="0" max="2048">
+          <div class="hint">0 = 不给 swap；建议给内存的 1/3，防瞬时尖峰被 OOM 杀</div>
+        </div>
+        <div class="field">
+          <label>CPU 限制 (%)</label>
+          <input id="fCpu" type="number" value="0" min="0" max="400">
+          <div class="hint">0 = 不限；100 = 1 核</div>
+        </div>
+      </div>
+      <div class="field-2">
+        <div class="field">
+          <label>上行限速 (kbit/s)</label>
+          <input id="fNetTx" type="number" value="0" min="0" max="1000000">
+          <div class="hint">0 = 不限（容器往外发）</div>
+        </div>
+        <div class="field">
+          <label>下行限速 (kbit/s)</label>
+          <input id="fNetRx" type="number" value="0" min="0" max="1000000">
+          <div class="hint">0 = 不限（外网进容器）</div>
+        </div>
+      </div>
       <div class="field">
         <label class="check"><input type="checkbox" id="fStart" checked><span>创建后立即启动</span></label>
         <label class="check"><input type="checkbox" id="fAuto"><span>设为开机自启</span></label>
@@ -1025,6 +1049,32 @@ tr.flash td{animation:okFlash .9s ease-out}
           <label>最大进程数</label>
           <input id="ePids" type="number" min="64" max="8192">
           <div class="hint">运行中可热生效</div>
+        </div>
+      </div>
+
+      <div class="field-2">
+        <div class="field">
+          <label>虚拟内存 (MB)</label>
+          <input id="eSwap" type="number" min="0" max="2048">
+          <div class="hint">0 = 不给 swap；运行中可热生效（有占用时先调大）</div>
+        </div>
+        <div class="field">
+          <label>CPU 限制 (%)</label>
+          <input id="eCpu" type="number" min="0" max="400">
+          <div class="hint">0 = 不限；100 = 1 核；运行中可热生效</div>
+        </div>
+      </div>
+
+      <div class="field-2">
+        <div class="field">
+          <label>上行限速 (kbit/s)</label>
+          <input id="eNetTx" type="number" min="0" max="1000000">
+          <div class="hint">0 = 不限；运行中即时生效</div>
+        </div>
+        <div class="field">
+          <label>下行限速 (kbit/s)</label>
+          <input id="eNetRx" type="number" min="0" max="1000000">
+          <div class="hint">0 = 不限；运行中即时生效</div>
         </div>
       </div>
 
@@ -1222,6 +1272,7 @@ function renderOverview(d){
   lastStats = d;
   lastRefreshAt = Date.now();
   tickFootAge();
+  if(window.wmRenderAlerts) window.wmRenderAlerts(d.alerts);
 }
 
 /* ---------- 容器表格 ---------- */
@@ -1331,6 +1382,7 @@ function buildDetailRow(c){
           ? `<button class="btn sm danger" data-act="stop" data-name="${esc(c.name)}">停止</button>
              <button class="btn sm" data-act="restart" data-name="${esc(c.name)}">重启</button>`
           : `<button class="btn sm ok" data-act="start" data-name="${esc(c.name)}">启动</button>`}
+        <button class="btn sm" data-act="bak" data-name="${esc(c.name)}" style="border-color:rgba(251,191,36,.45);color:var(--warn)">备份</button>
         <button class="btn sm" data-act="term" data-name="${esc(c.name)}" style="border-color:rgba(52,211,153,.45);color:var(--ok)">终端</button>
         <button class="btn sm" data-act="edit" data-name="${esc(c.name)}" style="border-color:rgba(34,211,238,.4);color:var(--accent)">编辑配置</button>
         <button class="btn sm" data-act="delete" data-name="${esc(c.name)}" style="border-color:rgba(248,113,113,.35);color:var(--danger)">删除</button>
@@ -1434,7 +1486,12 @@ async function submitCreate(){
     const r = await fetch('/api/container/create', {
       method:'POST',
       headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({name, suffix, mem_mb:mem, disk_mb:disk, start, autostart:auto, set_password:$('fPass').checked, ssh:$('fSsh').checked})
+      body: JSON.stringify({name, suffix, mem_mb:mem, disk_mb:disk,
+    swap_mb: parseInt($('fSwap').value,10) || 0,
+    cpu_pct: parseInt($('fCpu').value,10) || 0,
+    net_tx_kbps: parseInt($('fNetTx').value,10) || 0,
+    net_rx_kbps: parseInt($('fNetRx').value,10) || 0,
+    start, autostart:auto, set_password:$('fPass').checked, ssh:$('fSsh').checked})
     });
     const d = await r.json();
     if(d.steps && d.steps.length){
@@ -1942,7 +1999,11 @@ async function openEdit(name){
     $('editDiskUsed').textContent = (c.disk_used_mb||0) + ' / ' + (c.disk_mb||0) + ' MB';
     $('eMem').value = c.mem_mb || 128;
     $('ePids').value = c.pids_max || 512;
-    $('eDisk').value = c.disk_mb || 500;
+    $('eSwap').value = c.swap_mb || 0;
+  $('eCpu').value = c.cpu_pct || 0;
+  $('eNetTx').value = c.net_tx_kbps || 0;
+  $('eNetRx').value = c.net_rx_kbps || 0;
+  $('eDisk').value = c.disk_mb || 500;
     $('eDisk').min = c.disk_mb || 500;
     $('eAuto').checked = !!c.autostart;
     const running = c.state === 'RUNNING';
@@ -1977,7 +2038,12 @@ async function submitEdit(){
   try{
     const r = await fetch('/api/container/config', {
       method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({name: editingName, mem_mb:mem, pids_max:pids, disk_mb:disk, autostart:auto})
+      body: JSON.stringify({name: editingName, mem_mb:mem, pids_max:pids, disk_mb:disk,
+      swap_mb: parseInt($('eSwap').value,10) || 0,
+      cpu_pct: parseInt($('eCpu').value,10) || 0,
+      net_tx_kbps: parseInt($('eNetTx').value,10) || 0,
+      net_rx_kbps: parseInt($('eNetRx').value,10) || 0,
+      autostart:auto})
     });
     const d = await r.json();
     if(!r.ok || !d.ok){
@@ -2071,6 +2137,7 @@ document.addEventListener('click', async e=>{
     if(act==='passwd-copy'){ await copyPassword(actBtn.dataset.name, actBtn); return; }
     if(act==='passwd-reset'){ await resetPassword(actBtn.dataset.name, actBtn); return; }
     if(act==='term'){ await openTerm(actBtn.dataset.name); return; }
+    if(act==='bak'){ window.wmOpenBackup(actBtn.dataset.name); return; }
     if(act==='ssh-install'){ await sshAction(actBtn.dataset.name, 'install', actBtn); return; }
     if(act==='ssh-uninstall'){ await sshAction(actBtn.dataset.name, 'uninstall', actBtn); return; }
     await doAction(actBtn.dataset.name, act);
@@ -2800,6 +2867,375 @@ document.addEventListener('DOMContentLoaded', () => {
   } else {
     boot();
   }
+})();
+
+</script>
+<!-- B678-INLINED -->
+<script>
+/* B6/B7/B8 前端：告警条 + 资源趋势 + 容器备份
+   自包含：自己注入 <style>，自己在运行时建 DOM，不依赖现有 HTML 结构 */
+(function () {
+  'use strict';
+
+  /* ---------- 注入样式 ---------- */
+  var CSS = ''
+    + '.alert-bar{display:none;margin:0 0 12px;border-radius:10px;border:1px solid rgba(248,113,113,.45);background:rgba(248,113,113,.08)}'
+    + '.alert-bar.show{display:block}'
+    + '.alert-bar .ab-head{display:flex;align-items:center;gap:8px;padding:8px 12px;font-size:12.5px;font-weight:600;color:var(--danger)}'
+    + '.alert-bar .ab-list{padding:0 12px 10px;display:flex;flex-direction:column;gap:5px}'
+    + '.alert-bar .ab-item{font-size:12px;display:flex;gap:8px;align-items:baseline}'
+    + '.alert-bar .ab-item .lv{font-size:9.5px;padding:1px 5px;border-radius:4px;flex-shrink:0;font-family:var(--font-mono);font-weight:600}'
+    + '.alert-bar .ab-item .lv.crit{background:rgba(248,113,113,.2);color:var(--danger)}'
+    + '.alert-bar .ab-item .lv.warn{background:rgba(251,191,36,.18);color:var(--warn)}'
+    + '.trend-card{margin-top:14px}'
+    + '.trend-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:16px}'
+    + '@media(max-width:920px){.trend-grid{grid-template-columns:repeat(2,1fr)}}'
+    + '@media(max-width:560px){.trend-grid{grid-template-columns:1fr}}'
+    + '.trend-item{display:flex;flex-direction:column;gap:5px}'
+    + '.trend-item .ti-top{display:flex;justify-content:space-between;align-items:baseline}'
+    + '.trend-item .ti-name{font-size:12px;color:var(--muted)}'
+    + '.trend-item .ti-val{font-size:13px;font-weight:600;font-variant-numeric:tabular-nums}'
+    + '.trend-item .ti-sub{font-size:10.5px;color:var(--muted-2);font-family:var(--font-mono);min-height:13px}'
+    + '.trend-item canvas{width:100%;height:42px;display:block;border-radius:6px;background:var(--panel-2)}'
+    + '.bak-row{display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid var(--border)}'
+    + '.bak-row:last-child{border-bottom:none}'
+    + '.bak-row .bname{flex:1;font-family:var(--font-mono);font-size:11.5px;word-break:break-all;color:var(--text)}'
+    + '.bak-row .bsize{font-size:11.5px;color:var(--muted);flex-shrink:0}'
+    + '.bak-empty{font-size:12px;color:var(--muted-2);padding:14px 0;line-height:1.7}';
+  var st = document.createElement('style');
+  st.textContent = CSS;
+  document.head.appendChild(st);
+
+  /* ---------- 小工具 ---------- */
+  function el(tag, cls, txt) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (txt != null) e.textContent = txt;
+    return e;
+  }
+  function T(zh, en) {
+    return document.documentElement.getAttribute('data-lang') === 'en' ? en : zh;
+  }
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function toastMsg(m, bad) {
+    try { if (typeof toast === 'function') { toast(m, bad); return; } } catch (e) { }
+    var t = document.getElementById('toast');
+    if (t) { t.textContent = m; t.classList.add('show'); setTimeout(function () { t.classList.remove('show'); }, 2600); }
+  }
+
+  /* ---------- 告警条 ---------- */
+  var abar = null;
+
+  function ensureBar() {
+    if (abar && document.body.contains(abar)) return abar;
+    var w = document.querySelector('.wrap') || document.body;
+    abar = el('div', 'alert-bar');
+    abar.id = 'alertBar';
+    w.insertBefore(abar, w.firstChild);
+    return abar;
+  }
+
+  function renderAlerts(list) {
+    list = list || [];
+    window.__wmAlerts = list;
+    var b = ensureBar();
+    if (!list.length) { b.classList.remove('show'); b.innerHTML = ''; return; }
+    b.innerHTML = '';
+    var hd = el('div', 'ab-head');
+    hd.appendChild(el('span', '', '\u26A0'));
+    hd.appendChild(el('span', '', T(list.length + ' \u6761\u544A\u8B66', list.length + ' alert(s)')));
+    b.appendChild(hd);
+    var box = el('div', 'ab-list');
+    list.forEach(function (a) {
+      var r = el('div', 'ab-item');
+      r.appendChild(el('span', 'lv ' + (a.level === 'crit' ? 'crit' : 'warn'), a.level === 'crit' ? 'CRIT' : 'WARN'));
+      r.appendChild(el('span', '', a.msg));
+      box.appendChild(r);
+    });
+    b.appendChild(box);
+    b.classList.add('show');
+  }
+
+  /* ---------- 资源趋势 ---------- */
+  var tcard = null, tit = null, ttimer = null, tTitle = null, tRefresh = null;
+
+  function ensureTrend() {
+    if (tcard && document.body.contains(tcard)) return tcard;
+    var host = document.getElementById('tab-overview');
+    if (!host) return null;
+    tcard = el('div', 'card trend-card');
+    tcard.id = 'trendCard';
+    var head = el('div', 'card-head');
+    tTitle = el('div', 'card-title', T('\u8D44\u6E90\u8D8B\u52BF\uFF08\u8FD1 1 \u5C0F\u65F6\uFF09', 'Trends (last hour)'));
+    head.appendChild(tTitle);
+    var acts = el('div', 'card-actions');
+    var rf = el('button', 'btn sm', T('\u5237\u65B0', 'Refresh'));
+    tRefresh = rf;
+    rf.onclick = function () { loadTrend(true); };
+    acts.appendChild(rf);
+    head.appendChild(acts);
+    tcard.appendChild(head);
+    var g = el('div', 'trend-grid');
+    tcard.appendChild(g);
+    tit = {
+      cpu: mk(g, 'CPU', '%', '--accent'),
+      mem: mk(g, T('\u5185\u5B58', 'Memory'), '%', '--ok'),
+      disk: mk(g, T('\u78C1\u76D8', 'Disk'), '%', '--warn'),
+      net: mk(g, T('\u7F51\u7EDC', 'Network'), 'KB/s', '--danger')
+    };
+    host.appendChild(tcard);
+    return tcard;
+  }
+
+  function mk(g, n, u, v) {
+    var b = el('div', 'trend-item');
+    var top = el('div', 'ti-top');
+    var nameEl = el('div', 'ti-name', n);   // 保留引用，切语言时重写
+    top.appendChild(nameEl);
+    var val = el('div', 'ti-val', '\u2014');
+    top.appendChild(val);
+    b.appendChild(top);
+    var cv = document.createElement('canvas');
+    cv.width = 300; cv.height = 42;
+    b.appendChild(cv);
+    var sb = el('div', 'ti-sub', '');
+    b.appendChild(sb);
+    g.appendChild(b);
+    return { val: val, sub: sb, cv: cv, unit: u, v: v, data: [], nameEl: nameEl };
+  }
+
+  function draw(it) {
+    var cv = it.cv, ctx = cv.getContext('2d'), w = cv.width, hh = cv.height;
+    ctx.clearRect(0, 0, w, hh);
+    var d = it.data;
+    if (!d || !d.length) return;
+    var mx = 0, i;
+    for (i = 0; i < d.length; i++) if (d[i] > mx) mx = d[i];
+    if (mx <= 0) mx = 1;
+    var col = getComputedStyle(document.documentElement).getPropertyValue(it.v).trim() || '#22d3ee';
+    var sx = d.length > 1 ? w / (d.length - 1) : w;
+    ctx.beginPath();
+    for (i = 0; i < d.length; i++) {
+      var x = i * sx, y = hh - 3 - (d[i] / mx) * (hh - 6);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 1.4;
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+    ctx.lineTo(w, hh); ctx.lineTo(0, hh); ctx.closePath();
+    ctx.globalAlpha = 0.12; ctx.fillStyle = col; ctx.fill(); ctx.globalAlpha = 1;
+  }
+
+  function setIt(it, cur, avg, mx) {
+    var u = it.unit;
+    it.val.textContent = (cur == null ? '\u2014' : (Math.round(cur * 10) / 10) + (u === '%' ? '%' : ' ' + u));
+    var p = [];
+    if (avg != null) p.push(T('\u5747 ', 'avg ') + avg + (u === '%' ? '%' : ''));
+    if (mx != null) p.push(T('\u5CF0\u503C ', 'max ') + (Math.round(mx * 10) / 10) + (u === '%' ? '%' : ''));
+    it.sub.textContent = p.join(' \u00B7 ');
+    draw(it);
+  }
+
+  function loadTrend(ann) {
+    fetch('/api/history?minutes=60', { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (!ensureTrend()) return;
+        var pts = d.points || [], s = d.summary || {};
+        tit.cpu.data = pts.map(function (p) { return p.cpu; });
+        tit.mem.data = pts.map(function (p) { return p.mem; });
+        tit.disk.data = pts.map(function (p) { return p.disk; });
+        tit.net.data = pts.map(function (p) { return Math.max(p.rx_kbs, p.tx_kbs); });
+        var L = pts.length ? pts[pts.length - 1] : null;
+        setIt(tit.cpu, L ? L.cpu : null, s.cpu_avg, s.cpu_max);
+        setIt(tit.mem, L ? L.mem : null, s.mem_avg, s.mem_max);
+        setIt(tit.disk, L ? L.disk : null, null, s.disk_max);
+        setIt(tit.net, L ? Math.max(L.rx_kbs, L.tx_kbs) : null, null, Math.max(s.rx_max || 0, s.tx_max || 0));
+        if (!pts.length) {
+          tit.cpu.sub.textContent = T('\u6837\u672C\u4E0D\u8DB3\uFF0C\u4FDD\u6301\u9762\u677F\u6253\u5F00\u51E0\u5206\u949F\u540E\u51FA\u73B0\u66F2\u7EBF', 'Not enough samples yet');
+        }
+        if (ann) toastMsg(T('\u8D8B\u52BF\u5DF2\u5237\u65B0', 'Trends refreshed'));
+      })
+      .catch(function () { });
+  }
+
+  function startTrend() {
+    ensureTrend();
+    loadTrend(false);
+    if (!ttimer) ttimer = setInterval(function () { loadTrend(false); }, 60000);
+  }
+
+  /* ---------- 备份弹窗 ---------- */
+  var bm = null, bb = null, bt = null, bn = '';
+
+  function ensureBak() {
+    if (bm && document.body.contains(bm)) return bm;
+    bm = el('div', 'modal-mask');
+    bm.id = 'bakMask';
+    var box = el('div', 'modal');
+    box.style.maxWidth = '640px';
+    var hd = el('div', 'modal-head');
+    bt = el('span', '', T('\u5BB9\u5668\u5907\u4EFD', 'Container backup'));
+    hd.appendChild(bt);
+    box.appendChild(hd);
+    bb = el('div', 'modal-body');
+    box.appendChild(bb);
+    var ft = el('div', 'modal-foot');
+    var db = el('button', 'btn', T('\u5BFC\u51FA\u5F53\u524D\u5BB9\u5668', 'Export this container'));
+    db.onclick = function () { doExp(bn, db); };
+    var cb = el('button', 'btn', T('\u5173\u95ED', 'Close'));
+    cb.onclick = function () { bm.classList.remove('show'); };
+    ft.appendChild(db);
+    ft.appendChild(cb);
+    box.appendChild(ft);
+    bm.appendChild(box);
+    bm.addEventListener('click', function (e) { if (e.target === bm) bm.classList.remove('show'); });
+    document.body.appendChild(bm);
+    return bm;
+  }
+
+  function qs() {
+    var t = new URLSearchParams(location.search).get('t') || '';
+    return t ? '&t=' + encodeURIComponent(t) : '';
+  }
+
+  function loadBaks() {
+    fetch('/api/container/export', { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        var L = d.exports || [];
+        if (!L.length) {
+          bb.innerHTML = '<div class="bak-empty">' + esc(T('\u8FD8\u6CA1\u6709\u5907\u4EFD\u3002\u5BFC\u51FA\u9700\u8981\u5BB9\u5668\u5904\u4E8E\u505C\u6B62\u72B6\u6001\u3002', 'No backups yet. Exporting requires a stopped container.')) + '</div>';
+          return;
+        }
+        var q = qs(), out = '';
+        L.forEach(function (x) {
+          out += '<div class="bak-row"><span class="bname">' + esc(x.file) + '</span>'
+            + '<span class="bsize">' + esc(x.size_human) + '</span>'
+            + '<a class="btn sm" href="/api/container/export?file=' + encodeURIComponent(x.file) + q + '" download>' + esc(T('\u4E0B\u8F7D', 'Download')) + '</a>'
+            + '<button class="btn sm" data-bakdel="' + esc(x.file) + '" style="border-color:rgba(248,113,113,.45);color:var(--danger)">' + esc(T('\u5220\u9664', 'Delete')) + '</button></div>';
+        });
+        bb.innerHTML = out;
+        Array.prototype.forEach.call(bb.querySelectorAll('[data-bakdel]'), function (b) {
+          b.onclick = function () { delBak(b.getAttribute('data-bakdel')); };
+        });
+      })
+      .catch(function () {
+        bb.innerHTML = '<div class="bak-empty">' + esc(T('\u8BFB\u53D6\u5931\u8D25', 'Failed to load')) + '</div>';
+      });
+  }
+
+  function openBak(n) {
+    ensureBak();
+    bn = n;
+    bt.textContent = T('\u5BB9\u5668\u5907\u4EFD \u00B7 ', 'Container backup \u00B7 ') + n;
+    bb.innerHTML = '<div class="bak-empty">' + esc(T('\u52A0\u8F7D\u4E2D\u2026', 'Loading\u2026')) + '</div>';
+    bm.classList.add('show');
+    loadBaks();
+  }
+
+  function doExp(n, btn) {
+    var o = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = T('\u5BFC\u51FA\u4E2D\u2026', 'Exporting\u2026');
+    fetch('/api/container/export', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: n, action: 'export' })
+    })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok && j.ok, j: j }; }); })
+      .then(function (res) {
+        btn.disabled = false; btn.textContent = o;
+        if (!res.ok) { toastMsg(res.j.error || T('\u5BFC\u51FA\u5931\u8D25', 'Export failed'), true); return; }
+        toastMsg(res.j.message || T('\u5DF2\u5BFC\u51FA', 'Exported'));
+        loadBaks();
+      })
+      .catch(function (e) {
+        btn.disabled = false; btn.textContent = o;
+        toastMsg(T('\u8BF7\u6C42\u5931\u8D25: ', 'Request failed: ') + e.message, true);
+      });
+  }
+
+  function delBak(f) {
+    if (!confirm(T('\u5220\u9664\u5907\u4EFD ' + f + '\uFF1F', 'Delete backup ' + f + '?'))) return;
+    fetch('/api/container/export', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'delete', file: f })
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j.ok) { toastMsg(j.error || T('\u5220\u9664\u5931\u8D25', 'Delete failed'), true); return; }
+        toastMsg(T('\u5DF2\u5220\u9664', 'Deleted'));
+        loadBaks();
+      })
+      .catch(function () { });
+  }
+
+  /* ---------- 语言切换：重写自己建的文案 ----------
+     这些串（标题、曲线名、按钮）是 JS 生成后写死的，i18n 词典里没有，
+     所以要在 wmAfterLang 里主动换一遍。 */
+  function relabel() {
+    if (tTitle && document.body.contains(tTitle)) {
+      tTitle.textContent = T('\u8D44\u6E90\u8D8B\u52BF\uFF08\u8FD1 1 \u5C0F\u65F6\uFF09', 'Trends (last hour)');
+    }
+    if (tRefresh && document.body.contains(tRefresh)) {
+      tRefresh.textContent = T('\u5237\u65B0', 'Refresh');
+    }
+    if (tit) {
+      var ns = [
+        ['cpu', 'CPU', 'CPU'],
+        ['mem', '\u5185\u5B58', 'Memory'],
+        ['disk', '\u78C1\u76D8', 'Disk'],
+        ['net', '\u7F51\u7EDC', 'Network']
+      ];
+      for (var i = 0; i < ns.length; i++) {
+        var it = tit[ns[i][0]];
+        if (it && it.nameEl) it.nameEl.textContent = T(ns[i][1], ns[i][2]);
+      }
+      loadTrend(false);   // 重绘「均 / 峰值」里的文字
+    }
+    if (bm && bm.classList.contains('show')) loadBaks();
+  }
+
+  /* ---------- 对外 ---------- */
+  window.wmRenderAlerts = renderAlerts;
+  window.wmOpenBackup = openBak;
+  window.wmStartTrends = startTrend;
+  window.wmRelabelB678 = relabel;
+
+  /* 串一遍已有的 wmAfterLang，保证语言切换时两边都刷新 */
+  var _prevAfterLang = window.wmAfterLang;
+  window.wmAfterLang = function () {
+    try { relabel(); } catch (e) { }
+    if (typeof _prevAfterLang === 'function') { try { _prevAfterLang(); } catch (e) { } }
+  };
+
+  function boot() {
+    startTrend();
+    ensureBar();
+    if (window.__wmAlerts) renderAlerts(window.__wmAlerts);
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+  else boot();
+
+  /* 面板每 5 秒重绘会冲掉动态节点，这里补回来 */
+  var mo = new MutationObserver(function () {
+    if (!document.getElementById('trendCard') && document.getElementById('tab-overview')) {
+      ensureTrend();
+      loadTrend(false);
+    }
+    if (!document.getElementById('alertBar')) {
+      ensureBar();
+      if (window.__wmAlerts) renderAlerts(window.__wmAlerts);
+    }
+  });
+  try { mo.observe(document.body, { childList: true, subtree: true }); } catch (e) { }
 })();
 
 </script>

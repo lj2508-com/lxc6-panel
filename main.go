@@ -68,6 +68,7 @@ type Stats struct {
 	Containers []Container `json:"containers"`
 	Net        NetInfo     `json:"net"`
 	Counts     Counts      `json:"counts"`
+	Alerts     []Alert     `json:"alerts"`
 	TS         int64       `json:"ts"`
 	CollectMS  int64       `json:"collect_ms"`
 }
@@ -187,6 +188,16 @@ func statfs(path string) (uint64, uint64, error) {
 	}
 	bs := uint64(st.Bsize)
 	return st.Blocks * bs, st.Bavail * bs, nil
+}
+
+// runShortErr 同 runShort，但同时返回 error（需要判断成败时用）
+func runShortErr(timeout time.Duration, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
 }
 
 func runShort(timeout time.Duration, name string, args ...string) string {
@@ -682,7 +693,10 @@ type actionReq struct {
 }
 
 // ensureNetRegistered 容器启动后确保地址已注册（交给网络插件，幂等）
+// 同时把保存的带宽限制重新挂上——它不依赖插件，所以放在最前面。
 func ensureNetRegistered(name string) {
+	reapplyNetLimit(name)
+
 	if !pluginConfigured() || !cfg.PluginEnable {
 		return
 	}
@@ -901,6 +915,12 @@ func collectAll() Stats {
 	}
 	st.Counts.DiskUsedPct = st.Disk.UsagePct
 	st.CollectMS = time.Since(t0).Milliseconds()
+
+	// 告警评估（服务掉线 / 磁盘内存紧张 / 容器 OOM）
+	st.Alerts = computeAlerts(st)
+	notifyWebhook(st.Alerts)
+	// 记录历史采样点（供趋势曲线）
+	pushSample(st)
 	return st
 }
 
@@ -1116,6 +1136,15 @@ func main() {
 		}
 		handleAuthSetup(w, r)
 	})
+	// 资源历史曲线（近 1 小时）
+	mux.HandleFunc("/api/history", handleHistory)
+
+	// 告警查询（脚本用；面板直接从 /api/stats 拿）
+	mux.HandleFunc("/api/alerts", handleAlerts)
+
+	// 容器导出 / 备份管理
+	mux.HandleFunc("/api/container/export", handleExport)
+
 	// WebSSH：浏览器内直接进容器 shell（走 WebSocket）
 	mux.HandleFunc("/api/ws/term", func(w http.ResponseWriter, r *http.Request) {
 		if !authOK(r) {
