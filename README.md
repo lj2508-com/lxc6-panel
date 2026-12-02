@@ -49,6 +49,7 @@ ip -6 route | grep -q "dev eth0 proto kernel" && echo "A 类：需要插件" || 
 - **资源限制可调**：内存、**虚拟内存（swap）**、**CPU 配额**、**上下行带宽**，创建时设定，运行时也能改（前两项热生效）
 - **CLI 与 Web 双入口**：共用同一插件与配置，状态一致
 - **轻量监控**：CPU/内存/磁盘/负载/服务状态/网络，采集耗时 ~0ms（缓存命中）
+- **加载快**：首页 gzip 压缩（~431 KB → ~100 KB）+ ETag，二次打开直接 304
 - **三态主题**：自适应（跟随系统）/ 白天 / 黑夜，选择本地保存，刷新不丢
 - **中英双语**：中文 / English / 跟随浏览器，可随时切换，动态文案也会翻译
 - **网页终端**：浏览器里直接进容器 shell，走 `lxc-attach`，不依赖容器内 sshd
@@ -204,6 +205,14 @@ tc filter replace dev <veth> parent ffff: protocol all u32 match u32 0 0 \
 
 > ⚠️ 如果你绕过面板手动 `lxc-start`，带宽限制不会自动挂上 —— 用面板或 `webmgr boot` 启动即可。
 
+> 💡 **开了 swap 之后记得调 swappiness**：默认 `100` 会优先换出匿名页，对常驻服务不友好。
+> 建议 `vm.swappiness = 10`（swap 当保险，不当日常内存用）：
+>
+> ```bash
+> echo 'vm.swappiness = 10' > /etc/sysctl.d/99-webmgr-swap.conf
+> sysctl -p /etc/sysctl.d/99-webmgr-swap.conf
+> ```
+
 ### 查看当前限制
 
 ```bash
@@ -224,7 +233,8 @@ lxc-cgroup -n <容器> cpu.max           # CPU（"50000 100000" = 0.5 核）
 运行中的容器也能备份：面板会 `lxc-freeze` → 打包 → `lxc-unfreeze`。
 冻结期间进程不响应请求，但**TCP 连接不会被重置**，解冻后继续跑。
 
-> 备份文件不会自动清理，按需删除。想自动轮转可以自己加个 cron 删旧文件。
+> 备份**自动轮转**：只保留最近 **3** 份，且总占用不超过 **5 GB**，超出自动删最旧的。
+> 面板里能看到当前占用与上限。
 
 ---
 

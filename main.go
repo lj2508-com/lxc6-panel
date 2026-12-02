@@ -1188,9 +1188,12 @@ func main() {
 		if *token != "" && r.URL.Query().Get("t") == *token {
 			http.SetCookie(w, &http.Cookie{Name: "wt", Value: *token, Path: "/", HttpOnly: true, MaxAge: 86400 * 30})
 		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write(indexHTML)
+		// 走 gzip + ETag 版本（内容固定，可安全缓存/304）
+		serveIndex(w, r)
 	})
+
+	// 预热首页缓存（gzip + ETag），首个请求就不用等压缩了
+	prepareIndex()
 
 	srv := &http.Server{Addr: *listenAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	// 会话密钥：首次启动自动生成并写入配置（用于登录 Cookie 签名）

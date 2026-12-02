@@ -19,6 +19,12 @@ import (
 // 导出目录与文件名规则
 const exportDir = "/var/lib/webmgr/exports"
 
+// 自动轮转策略：保留最近 N 份，且总占用不超过上限
+const (
+	exportKeepCount = 3
+	exportMaxBytes  = 5 << 30 // 5 GB
+)
+
 var exportNameRe = regexp.MustCompile(`^[a-z][a-z0-9-]{1,30}-\d{8}-\d{6}\.tar\.gz$`)
 
 type exportReq struct {
@@ -112,7 +118,16 @@ func handleExport(w http.ResponseWriter, r *http.Request) {
 			http.ServeFile(w, r, p)
 			return
 		}
-		reply(200, map[string]any{"ok": true, "exports": listExports(), "dir": exportDir})
+		list := listExports()
+		var used int64
+		for _, x := range list {
+			used += x.Size
+		}
+		reply(200, map[string]any{
+			"ok": true, "exports": list, "dir": exportDir,
+			"total_size": used, "total_human": humanSize(used),
+			"keep_count": exportKeepCount, "max_bytes": exportMaxBytes, "max_human": humanSize(exportMaxBytes),
+		})
 		return
 	}
 
@@ -202,9 +217,15 @@ func handleExport(w http.ResponseWriter, r *http.Request) {
 		if fi != nil {
 			size = fi.Size()
 		}
+		// 自动轮转：只留最近几份，且总量不超上限（防止备份把磁盘吃满）
+		pruned := pruneExports(exportKeepCount, exportMaxBytes)
 		note := ""
 		if frozen {
 			note = "，备份期间容器已短暂冻结（连接未断）"
+		}
+		if len(pruned) > 0 {
+			note += fmt.Sprintf("；已自动清理 %d 个旧备份（保留最近 %d 个，总量上限 %s）",
+				len(pruned), exportKeepCount, humanSize(exportMaxBytes))
 		}
 		reply(200, map[string]any{
 			"ok":      true,
@@ -215,4 +236,23 @@ func handleExport(w http.ResponseWriter, r *http.Request) {
 			"download": "/api/container/export?file=" + file,
 		})
 	}
+}
+
+// pruneExports 按「保留最近 keep 个 + 总量不超 maxBytes」清理旧备份，返回被删的文件名。
+// 两个条件都满足才保留：先从最旧的删，直到数量与体积都合规。
+func pruneExports(keep int, maxBytes int64) []string {
+	all := listExports() // 已按时间倒序（新的在前）
+	removed := []string{}
+	var total int64
+	for i, x := range all {
+		total += x.Size
+		if i < keep && total <= maxBytes {
+			continue
+		}
+		if err := os.Remove(filepath.Join(exportDir, x.File)); err == nil {
+			removed = append(removed, x.File)
+			total -= x.Size
+		}
+	}
+	return removed
 }
