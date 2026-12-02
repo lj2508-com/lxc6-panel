@@ -1003,12 +1003,12 @@ func main() {
 
 	mux := http.NewServeMux()
 
+	// 健康检查：不鉴权（方便外部探活），因此只回最少的存活信息。
+	// 版本号、面板标题、运行时长都不回——它们对探测者没用，只会泄露信息。
 	mux.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ok": true, "version": version, "title": cfg.Title,
-			"uptime_sec": int64(time.Since(startedAt).Seconds()),
-		})
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	})
 
 	mux.HandleFunc("/api/setup/status", func(w http.ResponseWriter, r *http.Request) {

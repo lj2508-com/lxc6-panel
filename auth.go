@@ -196,13 +196,17 @@ func handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	ps := passwordSet()
 	// 未登录但可用 token 访问时，也算"有访问权"，只是仍建议设置账号密码
 	hasAccess := li || authOKEx(r)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	out := map[string]any{
 		"password_set": ps,
 		"logged_in":    li,
 		"need_login":   ps && !li,
 		"need_setup":   !ps && hasAccess,
-		"username":     cfg.Username,
-	})
+	}
+	// 用户名只给已登录的人——否则等于把一半凭证直接送给探测者
+	if li {
+		out["username"] = cfg.Username
+	}
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 // handleAuthLogin 账号密码登录
