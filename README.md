@@ -286,6 +286,28 @@ iptables -t nat -A PREROUTING -j WM4a1b2c3d4
 > ⚠️ 端口映射是把宿主端口**独占**出去的。填了 22 就会和宿主自己的 SSH 冲突 —— 宿主已占用时
 > iptables 不会报错，但访问会落到宿主而不是容器，选端口时避开 22/80/443 等已有服务。
 
+### 从宿主机自己访问不通（正常现象）
+
+端口映射挂在 `PREROUTING`，而本机发起的连接走 `OUTPUT` 链，根本不经过 `PREROUTING`。
+所以在服务器上 `curl 127.0.0.1:18080` 会失败，但外部机器访问是正常的。
+
+要验证，造一个不同网段的客户端：
+
+```bash
+ip netns add n4c
+ip link add v4a type veth peer name v4b
+ip link set v4b netns n4c
+ip addr add 10.50.0.1/24 dev v4a && ip link set v4a up
+ip netns exec n4c ip addr add 10.50.0.2/24 dev v4b
+ip netns exec n4c ip link set v4b up
+ip netns exec n4c ip route add default via 10.50.0.1
+ip netns exec n4c wget -qO- http://<宿主公网IP>:18080/    # 应返回容器里的服务
+ip netns del n4c && ip link del v4a
+```
+
+同一网段内的**另一个容器**访问也会失败：DNAT 只改目标不改源，容器的回应经二层直接回给对端、
+绕过宿主 conntrack，对端看到源地址不匹配就丢弃。真实外部客户端不受影响。
+
 ### 依赖
 
 需要宿主有 `iptables` 和 `net.ipv4.ip_forward = 1`（面板会自动写这个 sysctl）：
@@ -302,10 +324,14 @@ sysctl -w net.ipv4.ip_forward=1
 ```bash
 ip -4 addr show lxcbr6                                  # 应该有 10.99.0.1/24
 iptables -t nat -S | grep -E 'WM4|MASQUERADE'           # 出口与各容器的链
+iptables -t nat -S PREROUTING | grep WM4                # 必须有到 WM4xxx 的跳转，否则端口映射不生效
 iptables -t nat -S WM4xxxxxxxx                           # 某个容器的 DNAT 规则
 lxc-attach -n <容器> -- ip -4 addr show                  # 容器里应该有 10.99.0.x
 lxc-attach -n <容器> -- wget -qO- http://api.ipify.org   # 拿到公网 IPv4 就说明出口通了
 ```
+
+> 面板默认监听 `8099`（`/etc/webmgr.conf` 里的 `LISTEN`）。若你在 `8080` 上试 API 得到
+> `Cannot POST ...`，那多半是别的服务（比如 docker-proxy）占着 8080，不是面板。
 
 ---
 
