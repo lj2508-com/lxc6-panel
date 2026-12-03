@@ -48,7 +48,7 @@ ip -6 route | grep -q "dev eth0 proto kernel" && echo "A 类：需要插件" || 
 - **完整生命周期**：创建 → 改配置 → 启停 → 删除
 - **资源限制可调**：内存、**虚拟内存（swap）**、**CPU 配额**、**上下行带宽**，创建时设定，运行时也能改（前两项热生效）
 - **NAT4 可选**：纯 IPv6 容器按需加一条 IPv4 通道（私有 `10.99.0.0/24` + `MASQUERADE` 出口），支持宿主端口 DNAT 映射（`8080:80`、`2222:22/tcp`），默认关闭
-- **CLI 与 Web 双入口**：共用同一插件与配置；CLI 覆盖创建/改配/启停/删除，NAT4、swap、CPU/带宽、WebSSH、备份为面板独有
+- **CLI 与 Web 双入口**：共用同一插件与配置，两边状态一致；CLI 覆盖创建/改配/启停/删除与 NAT4，swap、CPU/带宽、WebSSH、备份为面板独有
 - **轻量监控**：CPU/内存/磁盘/负载/服务状态/网络，采集耗时 ~0ms（缓存命中）
 - **加载快**：首页 gzip 压缩（~431 KB → ~100 KB）+ ETag，二次打开直接 304
 - **三态主题**：自适应（跟随系统）/ 白天 / 黑夜，选择本地保存，刷新不丢
@@ -527,7 +527,15 @@ install -m 0755 cli/lxc6.sh /usr/local/bin/lxc6
 lxc6 setup
 lxc6 list
 lxc6 new web1 --mem 256 --disk 800 --start --auto
-lxc6 set web1 --mem 512          # 内存热生效
+lxc6 set web1 --mem 512                       # 内存热生效
+
+# NAT4：给容器加 IPv4 出口 + 端口映射
+lxc6 new web2 --nat4                          # 只开出口
+lxc6 new web3 --nat4 --nat4-ports 18080:80    # 出口 + 宿主 18080 转发到容器 80
+lxc6 set web3 --nat4 off                      # 关闭并摘掉规则
+lxc6 set web3 --nat4-ports 2222:22/tcp        # 改端口映射（会自动启用）
+lxc6 info web3                                # 查看分到的 IPv4 与端口
+
 lxc6 del web1 --yes
 ```
 
@@ -544,6 +552,9 @@ TOKEN=                      # 留空则不鉴权，公网部署务必设置
 BRIDGE=lxcbr6
 CONTAINER_GATEWAY=fe80::1
 IPV6_PREFIX=                # 留空自动探测
+LXCDIR=/var/lib/lxc
+NDPCONF=/etc/ndp-responder.conf
+TEMPLATE=/var/lib/lxc/.alpine-rootfs.tar.gz
 NETWORK_PLUGIN=             # 留空 = 不用插件
 PLUGIN_ENABLE=1
 DEFAULT_MEM_MB=192
@@ -554,7 +565,17 @@ DOCKER_CONTAINERS=
 ALERT_DISK_PCT=90            # 磁盘使用率阈值 %
 ALERT_MEM_PCT=90             # 内存使用率阈值 %
 ALERT_WEBHOOK=               # 告警变化时 POST 到这里
+
+# ---- 以下几项由面板自动写入，一般不用手改 ----
+# 账号密码：设置后改用账号密码登录（PASSWORD_HASH 是 PBKDF2 结果，不是明文）
+USERNAME=
+PASSWORD_HASH=
+# 会话 Cookie 的签名密钥；留空时首次启动自动生成 32 字节随机值
+SESSION_SECRET=
 ```
+
+> `TOKEN`、`USERNAME`/`PASSWORD_HASH` 两种登录方式可以并存：脚本和 CLI 始终用 token，
+> 浏览器用账号密码。忘记密码时删掉 `PASSWORD_HASH` 那一行再重启，即可回到 token 登录重设。
 
 完整字段见 [examples/webmgr.conf.example](examples/webmgr.conf.example)。
 

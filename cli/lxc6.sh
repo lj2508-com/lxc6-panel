@@ -18,6 +18,8 @@
 #   --ip <后缀|完整地址>   --mem <MB>   --disk <MB>   --pids <N>
 #   --start                创建后立即启动
 #   --auto on|off          开机自启（new 里写 --auto 表示开启）
+#   --nat4                 启用 NAT4：分配内网 IPv4，可走 IPv4 出网
+#   --nat4-ports <列表>    端口映射 18080:80,2222:22/tcp（会一并启用 NAT4）
 #   --yes                  删除时跳过交互确认
 #
 # 配置文件：/etc/lxc6.conf（可用 LXC6_CONF 环境变量指定）
@@ -105,7 +107,7 @@ cfg_set(){ # 替换或追加配置项： cfg_set name key value
   cat "$tmp" > "$f"; rm -f "$tmp"
 }
 
-ct_ipv6(){ lxc-info -n "$1" -iH 2>/dev/null | grep -v fe80 | head -1; }
+ct_ipv6(){ lxc-info -n "$1" -iH 2>/dev/null | grep -v fe80 | grep ":" | head -1; }
 
 cfg_ipv6(){ # 从配置读容器地址
   awk -F'= *' '/lxc\.net\.[0-9]+\.ipv6\.address/ {print $2}' "$LXCDIR/$1/config" 2>/dev/null \
@@ -201,6 +203,135 @@ next_free_suffix(){
 }
 
 # ---------- 子命令 ----------
+# ---------- NAT4：给容器加一条 IPv4 通道（与面板共用 webmgr.meta）----------
+N4_GW=10.99.0.1
+N4_PFX=10.99.0.
+
+n4_meta(){ sed -n "s/^$2=//p" "$LXCDIR/$1/webmgr.meta" 2>/dev/null | head -1; }
+
+n4_meta_set(){ # n4_meta_set <名字> <键> <值>；值为空则删除该键
+  local f="$LXCDIR/$1/webmgr.meta" k="$2" v="$3" tmp
+  tmp=$(mktemp)
+  [ -f "$f" ] && grep -v "^$k=" "$f" > "$tmp"
+  [ -n "$v" ] && printf '%s=%s\n' "$k" "$v" >> "$tmp"
+  if [ -s "$tmp" ]; then install -m 0600 "$tmp" "$f"; else rm -f "$f"; fi
+  rm -f "$tmp"
+}
+
+n4_chain(){ printf 'WM4%s' "$(printf '%s' "$1" | sha256sum | cut -c1-8)"; }
+
+n4_ipv4(){ cfg_get "$1" 'lxc.net.0.ipv4.address' | cut -d/ -f1; }
+
+n4_alloc(){ # 从 10.99.0.2-254 里挑第一个空闲地址
+  local used a i
+  used=$(for n in $(ct_names); do n4_ipv4 "$n"; done)
+  i=2
+  while [ "$i" -le 254 ]; do
+    a="${N4_PFX}${i}"
+    echo "$used" | grep -qx "$a" || { echo "$a"; return 0; }
+    i=$((i+1))
+  done
+  return 1
+}
+
+n4_parser(){ # 校验端口映射，成功则输出 协议:宿主端口:容器端口 ...
+  local s item proto hp cp out="" seen=""
+  s=$(echo "$1" | tr ',' ' ')
+  for item in $s; do
+    proto=both
+    case "$item" in
+      */tcp) proto=tcp; item="${item%/tcp}" ;;
+      */udp) proto=udp; item="${item%/udp}" ;;
+      */*)   return 1 ;;
+    esac
+    case "$item" in
+      *:*) hp="${item%%:*}"; cp="${item#*:}" ;;
+      *)   return 1 ;;
+    esac
+    case "$hp" in ''|*[!0-9]*) return 1 ;; esac
+    case "$cp" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$hp" -ge 1 ] && [ "$hp" -le 65535 ] || return 1
+    [ "$cp" -ge 1 ] && [ "$cp" -le 65535 ] || return 1
+    case " $seen " in *" $hp/$proto "*) return 1 ;; esac
+    seen="$seen $hp/$proto"
+    case "$proto" in
+      both) out="$out tcp:$hp:$cp udp:$hp:$cp" ;;
+      *)    out="$out $proto:$hp:$cp" ;;
+    esac
+  done
+  echo $out
+}
+
+n4_purge(){ # 彻底删掉一条链，含 iptables-nft 留下的残链
+  local ch="$1" i=0
+  while [ "$i" -lt 8 ]; do
+    iptables -t nat -D PREROUTING -j "$ch" 2>/dev/null || break
+    i=$((i+1))
+  done
+  iptables -t nat -F "$ch" 2>/dev/null
+  iptables -t nat -X "$ch" 2>/dev/null
+  if command -v nft >/dev/null 2>&1 && nft list chain ip nat "$ch" >/dev/null 2>&1; then
+    nft delete chain ip nat "$ch" 2>/dev/null
+  fi
+  return 0
+}
+
+n4_host_ready(){
+  command -v iptables >/dev/null 2>&1 || die "系统缺少 iptables（apt install iptables）"
+  ip addr add "${N4_GW}/24" dev "$BRIDGE" 2>/dev/null
+  sysctl -qw net.ipv4.ip_forward=1
+  iptables -t nat -C POSTROUTING -s 10.99.0.0/24 ! -d 10.99.0.0/24 -j MASQUERADE 2>/dev/null \
+    || iptables -t nat -A POSTROUTING -s 10.99.0.0/24 ! -d 10.99.0.0/24 -j MASQUERADE
+  iptables -C FORWARD -i "$BRIDGE" -j ACCEPT 2>/dev/null || iptables -A FORWARD -i "$BRIDGE" -j ACCEPT
+  iptables -C FORWARD -o "$BRIDGE" -d 10.99.0.0/24 -j ACCEPT 2>/dev/null \
+    || iptables -A FORWARD -o "$BRIDGE" -d 10.99.0.0/24 -j ACCEPT
+  return 0
+}
+
+n4_apply(){ # 按容器配置与 meta 重挂 NAT4 规则
+  local n="$1" ip ports ch r proto hp cp
+  ip=$(n4_ipv4 "$n")
+  if [ "$(n4_meta "$n" nat4)" != 1 ] || [ -z "$ip" ]; then
+    n4_purge "$(n4_chain "$n")"
+    return 0
+  fi
+  n4_host_ready
+  ch=$(n4_chain "$n")
+  n4_purge "$ch"
+  iptables -t nat -N "$ch" || die "创建 NAT4 链失败: $ch"
+  ports=$(n4_meta "$n" nat4_ports)
+  if [ -n "$ports" ]; then
+    for r in $(n4_parser "$ports"); do
+      proto="${r%%:*}"; r="${r#*:}"
+      hp="${r%%:*}"; cp="${r#*:}"
+      iptables -t nat -A "$ch" -p "$proto" --dport "$hp" -j DNAT --to-destination "$ip:$cp" \
+        || die "添加 DNAT 失败: $hp -> $cp"
+    done
+    iptables -t nat -C PREROUTING -j "$ch" 2>/dev/null || iptables -t nat -A PREROUTING -j "$ch"
+  fi
+  return 0
+}
+
+n4_clear(){ n4_purge "$(n4_chain "$1")"; }
+
+n4_write_config(){ # 把 IPv4 写进容器配置，紧跟 ipv6.gateway 之后（LXC 对段内顺序敏感）
+  local n="$1" ip="$2" f tmp
+  f="$LXCDIR/$1/config"
+  cfg_get "$n" 'lxc.net.0.ipv4.address' | grep -q . && return 0
+  tmp=$(mktemp)
+  awk -v ip="$ip" -v gw="$N4_GW" '
+    { print }
+    /^[ \t]*lxc\.net\.0\.ipv6\.gateway[ \t]*=/ && !done {
+      print "lxc.net.0.ipv4.address = " ip "/24"
+      print "lxc.net.0.ipv4.gateway = " gw
+      done = 1
+    }
+  ' "$f" > "$tmp"
+  cat "$tmp" > "$f"
+  rm -f "$tmp"
+}
+
+
 cmd_list(){
   detect_prefix
   local names; names=$(ct_names)
@@ -276,6 +407,9 @@ cmd_info(){
   printf '  状态      %s\n' "$(ct_state "$n")"
   printf '  自启      %s\n' "$([ "$(cfg_get "$n" lxc.start.auto)" = 1 ] && echo 已开启 || echo 未开启)"
   printf '  IPv6      %s\n' "$(ct_ipv6 "$n" 2>/dev/null || echo -)"
+  local n4ip n4p
+  n4ip=$(n4_ipv4 "$n"); n4p=$(n4_meta "$n" nat4_ports)
+  [ -n "$n4ip" ] && printf '  NAT4      %s%s\n' "$n4ip" "${n4p:+（端口 $n4p）}"
   printf '  配置      %s\n' "$LXCDIR/$n/config"
   printf '  镜像      %s  (%s / %s MB)\n' "$LXCDIR/$n/rootfs.raw" "$(img_used_mb "$n")" "$(img_total_mb "$n")"
   printf '  内存上限  %s MB\n' "$(mem_limit_mb "$n")"
@@ -293,22 +427,33 @@ cmd_info(){
 
 cmd_new(){
   need_root; detect_prefix
-  local name="" iparg="" mem="$DEFAULT_MEM" disk="$DEFAULT_DISK" do_start=0 auto=0 pids=512
+  local name="" iparg="" mem="$DEFAULT_MEM" disk="$DEFAULT_DISK" do_start=0 auto=0 pids=512 nat4=0 n4ports=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --ip)    iparg="$2"; shift 2;;
       --mem)   mem="$2"; shift 2;;
       --disk)  disk="$2"; shift 2;;
       --pids)  pids="$2"; shift 2;;
+      --nat4)       nat4=1; shift;;
+      --nat4-ports) n4ports="$2"; nat4=1; shift 2;;
       --start) do_start=1; shift;;
       --auto)  auto=1; shift;;
       *) if [ -z "$name" ]; then name="$1"; shift; else die "未知参数: $1"; fi;;
     esac
   done
-  [ -n "$name" ] || die "用法: lxc6 new <名字> [--ip 后缀] [--mem MB] [--disk MB] [--start] [--auto]"
+  [ -n "$name" ] || die "用法: lxc6 new <名字> [--ip 后缀] [--mem MB] [--disk MB] [--nat4] [--nat4-ports 列表] [--start] [--auto]"
   echo "$name" | grep -qE '^[a-z][a-z0-9-]{1,30}$' || die "名称需小写字母开头，2-31 位，可含数字与连字符"
   ct_exists "$name" && die "容器已存在: $name"
   [ -n "${PREFIX:-}" ] || die "未探测到 IPv6 前缀，请先在 $CONF 里设置 PREFIX="
+
+  # NAT4：先校验端口映射，再从地址池分配一个 IPv4
+  local n4addr=""
+  if [ "$nat4" = 1 ]; then
+    if [ -n "$n4ports" ]; then
+      n4_parser "$n4ports" >/dev/null || die "端口映射格式错误，示例：18080:80 或 2222:22/tcp"
+    fi
+    n4addr=$(n4_alloc) || die "NAT4 地址池已满（10.99.0.2-254）"
+  fi
 
   iparg="${iparg:-$(next_free_suffix)}"
   local addr; addr=$(full_addr "$iparg")
@@ -359,6 +504,8 @@ lxc.cgroup2.pids.max = $pids
 lxc.start.auto = $auto
 EOF
 
+  [ -n "$n4addr" ] && n4_write_config "$name" "$n4addr"
+
   info "5/6 注册地址与路由"
   register_ip "$addr" "$name"
 
@@ -368,9 +515,18 @@ EOF
     sleep 2
   fi
 
+  # NAT4：先写 meta，再挂规则（lxc6 start 时也会按 meta 重挂）
+  if [ "$nat4" = 1 ]; then
+    n4_meta_set "$name" nat4 1
+    n4_meta_set "$name" nat4_ports "$n4ports"
+    info "配置 NAT4（IPv4 通道）"
+    n4_apply "$name"
+  fi
+
   echo
   ok "容器 $name 创建完成"
   echo "    地址: $addr"
+  [ -n "$n4addr" ] && echo "    NAT4: $n4addr${n4ports:+（端口 $n4ports）}"
   echo "    配置: $dir/config"
   [ "$do_start" = "1" ] && [ "$(ct_state "$name")" = "RUNNING" ] && ok "已启动"
   return 0
@@ -382,6 +538,8 @@ cmd_start(){
   lxc-start -n "$n" -d 2>&1 | grep -v '^$' || true
   sleep 2
   local ip; ip=$(cfg_ipv6 "$n"); [ -n "$ip" ] && register_ip "$ip" "$n"
+  # NAT4 规则不持久化，启动后按 meta 重挂
+  [ "$(n4_meta "$n" nat4)" = 1 ] && n4_apply "$n"
   [ "$(ct_state "$n")" = "RUNNING" ] && ok "$n 已启动" || die "$n 启动失败"
 }
 
@@ -414,6 +572,7 @@ cmd_del(){
   local ip; ip=$(cfg_ipv6 "$n")
   [ "$(ct_state "$n")" = "RUNNING" ] && { info "停止容器"; cmd_stop "$n" >/dev/null; }
   [ -n "$ip" ] && unregister_ip "$ip" "$n"
+  n4_clear "$n"
   info "销毁容器"
   lxc-destroy -n "$n" -f >/dev/null 2>&1 || true
   if [ -d "$LXCDIR/$n" ]; then
@@ -478,15 +637,17 @@ cmd_passwd(){
 cmd_set(){
   need_root
   local n="${1:-}"; shift 2>/dev/null || true
-  [ -n "$n" ] || die "用法: lxc6 set <名字> [--mem MB] [--disk MB] [--pids N] [--auto on|off]"
+  [ -n "$n" ] || die "用法: lxc6 set <名字> [--mem MB] [--disk MB] [--pids N] [--auto on|off] [--nat4 on|off] [--nat4-ports 列表]"
   ct_exists "$n" || die "容器不存在: $n"
-  local mem="" disk="" pids="" auto="" changed=0
+  local mem="" disk="" pids="" auto="" nat4="" n4ports="" n4ports_set=0 changed=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --mem)  mem="$2"; shift 2;;
       --disk) disk="$2"; shift 2;;
       --pids) pids="$2"; shift 2;;
       --auto) auto="$2"; shift 2;;
+      --nat4) nat4="$2"; shift 2;;
+      --nat4-ports) n4ports="$2"; n4ports_set=1; shift 2;;
       *) die "未知参数: $1";;
     esac
   done
@@ -534,6 +695,40 @@ cmd_set(){
     [ -n "${dev:-}" ] && resize2fs "$dev" >/dev/null 2>&1
     umount "$rootfs"
     ok "磁盘已扩容至 ${disk}MB（文件系统已调整）"
+    changed=1
+  fi
+
+  # ---- NAT4 ----
+  if [ -n "$nat4" ] || [ "$n4ports_set" = 1 ]; then
+    local on cur_ip saved_ports
+    on=$(n4_meta "$n" nat4)
+    if [ -n "$nat4" ]; then
+      case "$nat4" in
+        on|1|true)   on=1 ;;
+        off|0|false) on=0 ;;
+        *) die "--nat4 只能是 on 或 off" ;;
+      esac
+    fi
+    if [ "$n4ports_set" = 1 ]; then
+      n4_parser "$n4ports" >/dev/null || die "端口映射格式错误，示例：18080:80 或 2222:22/tcp"
+      on=1
+    fi
+    cur_ip=$(n4_ipv4 "$n")
+    if [ "$on" = 1 ] && [ -z "$cur_ip" ]; then
+      cur_ip=$(n4_alloc) || die "NAT4 地址池已满（10.99.0.2-254）"
+      n4_write_config "$n" "$cur_ip"
+      warn "已分配 IPv4 $cur_ip，需要重启容器才生效：lxc6 restart $n"
+    fi
+    n4_meta_set "$n" nat4 "$on"
+    [ "$n4ports_set" = 1 ] && n4_meta_set "$n" nat4_ports "$n4ports"
+    if [ "$on" = 1 ]; then
+      n4_apply "$n"
+      saved_ports=$(n4_meta "$n" nat4_ports)
+      ok "NAT4 已启用：$cur_ip${saved_ports:+，端口 $saved_ports}"
+    else
+      n4_clear "$n"
+      ok "NAT4 已关闭"
+    fi
     changed=1
   fi
 
@@ -669,7 +864,7 @@ EOF
   echo "    访问: http://$(hostname -I | awk '{print $1}'):${p:-8099}/"
 }
 
-cmd_help(){ sed -n '3,27p' "$0" | sed 's/^# \{0,1\}//'; }
+cmd_help(){ sed -n '3,25p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # ---------- 入口 ----------
 [ $# -eq 0 ] && { cmd_help; exit 0; }
