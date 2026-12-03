@@ -43,14 +43,21 @@ func nat4Chain(name string) string {
 	return "WM4" + hex.EncodeToString(sum[:4])
 }
 
-// ensureIptRule 幂等添加规则：先 -C 查，不存在才 -A
-func ensureIptRule(table, chain string, spec ...string) {
+// ensureIptRule 幂等添加规则：先 -C 查，不存在才 -A。
+// 失败一定把 iptables 的原话带回来——早期版本用 runShort 丢弃了返回值，
+// 结果链建好了、跳转没挂上，面板却仍报「NAT4 就绪」。
+func ensureIptRule(table, chain string, spec ...string) error {
 	chk := append([]string{"-t", table, "-C", chain}, spec...)
 	if _, err := runShortErr(5*time.Second, "iptables", chk...); err == nil {
-		return
+		return nil
 	}
 	add := append([]string{"-t", table, "-A", chain}, spec...)
-	runShort(5*time.Second, "iptables", add...)
+	out, err := runShortErr(5*time.Second, "iptables", add...)
+	if err != nil {
+		return fmt.Errorf("iptables -t %s -A %s %s 失败: %s",
+			table, chain, strings.Join(spec, " "), firstLine(out))
+	}
+	return nil
 }
 
 // nat4HostReady 准备宿主侧：网桥 IPv4、转发、MASQUERADE、FORWARD（全部幂等）
@@ -63,11 +70,17 @@ func nat4HostReady() error {
 	// 转发（可能已是 1，幂等）
 	runShort(3*time.Second, "sysctl", "-w", "net.ipv4.ip_forward=1")
 	// 出口 NAT
-	ensureIptRule("nat", "POSTROUTING", "-s", nat4Subnet, "!", "-d", nat4Subnet, "-j", "MASQUERADE")
+	if err := ensureIptRule("nat", "POSTROUTING", "-s", nat4Subnet, "!", "-d", nat4Subnet, "-j", "MASQUERADE"); err != nil {
+		return err
+	}
 	// 容器 → 外网
-	ensureIptRule("filter", "FORWARD", "-i", cfg.Bridge, "-j", "ACCEPT")
+	if err := ensureIptRule("filter", "FORWARD", "-i", cfg.Bridge, "-j", "ACCEPT"); err != nil {
+		return err
+	}
 	// 外网 → 容器（DNAT 后目标落在私有网段，这里只放行去往该网段的转发）
-	ensureIptRule("filter", "FORWARD", "-o", cfg.Bridge, "-d", nat4Subnet, "-j", "ACCEPT")
+	if err := ensureIptRule("filter", "FORWARD", "-o", cfg.Bridge, "-d", nat4Subnet, "-j", "ACCEPT"); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -190,17 +203,66 @@ func nat4Enabled(name string) bool {
 	return nat4IPv4Of(name) != ""
 }
 
-// nat4ClearRules 摘掉某容器的 DNAT 链与跳转
-func nat4ClearRules(name string) {
-	chain := nat4Chain(name)
-	// 从 PREROUTING 上摘跳转（可能不存在）
-	for i := 0; i < 3; i++ {
+// nat4Chains 列出 nat 表里所有 WM4 开头的链（含 iptables 带不动的残链）
+func nat4Chains() []string {
+	out := []string{}
+	// nft 能列出残链，优先用它
+	if strings.TrimSpace(runShort(3*time.Second, "sh", "-c", "command -v nft")) != "" {
+		txt := runShort(5*time.Second, "sh", "-c", "nft list table ip nat 2>/dev/null")
+		for _, line := range strings.Split(txt, "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "chain WM4") {
+				continue
+			}
+			if f := strings.Fields(line); len(f) >= 2 {
+				out = append(out, strings.TrimSuffix(f[1], " {"))
+			}
+		}
+		return out
+	}
+	txt := runShort(5*time.Second, "sh", "-c", "iptables -t nat -S 2>/dev/null | grep '^-N WM4'")
+	for _, line := range strings.Split(txt, "\n") {
+		if f := strings.Fields(line); len(f) >= 2 {
+			out = append(out, f[1])
+		}
+	}
+	return out
+}
+
+// nat4PurgeChain 彻底清掉一条链：摘跳转 → 清空 → 删除 → 失败则 nft 兜底。
+//
+// 为什么需要 nft 兜底：iptables-nft 偶尔会留下一条自己再也操作不了的链，
+// 之后任何 iptables 命令都报 "incompatible, use 'nft' tool"。
+// 这种残链会让同名容器的下一次创建在 -N/-F 上失败，NAT4 就彻底装不上了。
+func nat4PurgeChain(chain string) error {
+	// 1) 摘掉所有指向它的跳转
+	for i := 0; i < 8; i++ {
 		if _, err := runShortErr(5*time.Second, "iptables", "-t", "nat", "-D", "PREROUTING", "-j", chain); err != nil {
 			break
 		}
 	}
+	// 2) 常规清理（残链状态下会失败，交给下面的 nft）
 	runShort(5*time.Second, "iptables", "-t", "nat", "-F", chain)
 	runShort(5*time.Second, "iptables", "-t", "nat", "-X", chain)
+	// 3) 还有就用 nft 删
+	for _, c := range nat4Chains() {
+		if c == chain {
+			runShort(5*time.Second, "nft", "delete", "chain", "ip", "nat", chain)
+			break
+		}
+	}
+	// 4) 复核
+	for _, c := range nat4Chains() {
+		if c == chain {
+			return fmt.Errorf("NAT4 链 %s 无法删除（可能仍被其他规则引用）", chain)
+		}
+	}
+	return nil
+}
+
+// nat4ClearRules 摘掉某容器的 DNAT 链与跳转（删除容器时调用，尽力而为）
+func nat4ClearRules(name string) {
+	_ = nat4PurgeChain(nat4Chain(name))
 }
 
 // applyNat4 按容器当前状态挂/摘 NAT4 规则
@@ -229,9 +291,12 @@ func applyNat4(name string, enabled bool) (string, error) {
 	}
 
 	chain := nat4Chain(name)
-	// 建链；已存在则清空重来，保证幂等
-	if _, e := runShortErr(5*time.Second, "iptables", "-t", "nat", "-N", chain); e != nil {
-		runShort(5*time.Second, "iptables", "-t", "nat", "-F", chain)
+	// 先彻底清场（含 iptables-nft 留下的残链），再建新链，保证幂等且能自愈
+	if err := nat4PurgeChain(chain); err != nil {
+		return "", err
+	}
+	if out, e := runShortErr(5*time.Second, "iptables", "-t", "nat", "-N", chain); e != nil {
+		return "", fmt.Errorf("创建 NAT4 链 %s 失败: %s", chain, firstLine(out))
 	}
 
 	for _, p := range ports {
@@ -240,14 +305,21 @@ func applyNat4(name string, enabled bool) (string, error) {
 			protos = []string{p.Proto}
 		}
 		for _, proto := range protos {
-			runShort(5*time.Second, "iptables", "-t", "nat", "-A", chain,
+			if err := ensureIptRule("nat", chain,
 				"-p", proto, "--dport", strconv.Itoa(p.HostPort),
-				"-j", "DNAT", "--to-destination", ip+":"+strconv.Itoa(p.CtrPort))
+				"-j", "DNAT", "--to-destination", ip+":"+strconv.Itoa(p.CtrPort)); err != nil {
+				return "", err
+			}
 		}
 	}
-	// 有端口才挂到 PREROUTING，避免空链白占一跳
+	// 有端口才挂到 PREROUTING，避免空链白占一跳；挂完再核一遍确保真的生效
 	if len(ports) > 0 {
-		ensureIptRule("nat", "PREROUTING", "-j", chain)
+		if err := ensureIptRule("nat", "PREROUTING", "-j", chain); err != nil {
+			return "", fmt.Errorf("端口映射挂到 PREROUTING 失败: %v", err)
+		}
+		if _, err := runShortErr(5*time.Second, "iptables", "-t", "nat", "-C", "PREROUTING", "-j", chain); err != nil {
+			return "", fmt.Errorf("端口映射未生效：PREROUTING 缺少到 %s 的跳转", chain)
+		}
 	}
 
 	if len(ports) == 0 {
