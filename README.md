@@ -41,14 +41,14 @@ ip -6 route | grep -q "dev eth0 proto kernel" && echo "A 类：需要插件" || 
 
 ## 特性
 
-- **单二进制**：8.1 MB，前端资源 `go:embed` 内嵌，服务器无需 Go/Node/Python
+- **单二进制**：8.2 MB，前端资源 `go:embed` 内嵌，服务器无需 Go/Node/Python
 - **零安装脚本**：`webmgr setup` 一条命令完成初始化
 - **纯 IPv6 容器**：容器只有 IPv6 地址，可指定入口/出口
 - **插件化网络**：IPv6 打通方式做成插件，换服务商不用改代码
 - **完整生命周期**：创建 → 改配置 → 启停 → 删除
 - **资源限制可调**：内存、**虚拟内存（swap）**、**CPU 配额**、**上下行带宽**，创建时设定，运行时也能改（前两项热生效）
 - **NAT4 可选**：纯 IPv6 容器按需加一条 IPv4 通道（私有 `10.99.0.0/24` + `MASQUERADE` 出口），支持宿主端口 DNAT 映射（`8080:80`、`2222:22/tcp`），默认关闭
-- **CLI 与 Web 双入口**：共用同一插件与配置，状态一致
+- **CLI 与 Web 双入口**：共用同一插件与配置；CLI 覆盖创建/改配/启停/删除，NAT4、swap、CPU/带宽、WebSSH、备份为面板独有
 - **轻量监控**：CPU/内存/磁盘/负载/服务状态/网络，采集耗时 ~0ms（缓存命中）
 - **加载快**：首页 gzip 压缩（~431 KB → ~100 KB）+ ETag，二次打开直接 304
 - **三态主题**：自适应（跟随系统）/ 白天 / 黑夜，选择本地保存，刷新不丢
@@ -104,8 +104,6 @@ CPU（含实时曲线）、内存、Swap、磁盘、负载、服务状态、网�
 
 每行展开后可看到 IPv6、内存、磁盘、端口，以及 **root 密码（只给复制按钮，不显示明文）**、SSH 服务状态、进入终端按钮。
 
-![登录](docs/screenshots/15-login.png)
-
 ---
 
 ## WebSSH 网页终端
@@ -133,8 +131,8 @@ CPU（含实时曲线）、内存、Swap、磁盘、负载、服务状态、网�
 连接方式（**IPv6 必须加方括号**）：
 
 ```bash
-ssh root@2a0c:8fc0:6494::10                 # 默认 22 端口
-ssh -p 22 root@[2a0c:8fc0:6494::10]         # 指定端口要方括号
+ssh root@2001:db8:abcd::10                  # 默认 22 端口
+ssh -p 22 root@[2001:db8:abcd::10]          # 指定端口要方括号
 ```
 
 > ⚠️ 容器 IPv6 是公网直通的，装好 SSH 后 22 端口对全网开放。密码是 16 位随机串，但仍建议按需开启、或用密钥登录。
@@ -158,11 +156,13 @@ ssh -p 22 root@[2a0c:8fc0:6494::10]         # 指定端口要方括号
 - 删除账号密码后，旧的会话 Cookie 立即失效
 - `/etc/webmgr.conf` 权限 600
 
+![登录](docs/screenshots/15-login.png)
+
 ---
 
 ## 资源限制（内存 / 虚拟内存 / CPU / 带宽）
 
-容器默认只限内存和磁盘。这四项在**创建时**和**运行中**都能调：
+容器默认只限内存和磁盘。下面这几项在**创建时**和**运行中**都能调：
 
 | 项 | 字段 | 写入位置 | 运行中生效 |
 |---|---|---|---|
@@ -255,10 +255,10 @@ lxc-cgroup -n <容器> cpu.max           # CPU（"50000 100000" = 0.5 核）
 只有出口的话，容器能出去但外面进不来。需要对外提供服务时填端口映射：
 
 ```
-8080:80            宿主 8080 → 容器 80（tcp + udp 都映射）
+18080:80           宿主 18080 → 容器 80（tcp + udp 都映射）
 2222:22/tcp        只映射 tcp
 5353:53/udp        只映射 udp
-8080:80,2222:22    多条用逗号分隔
+18080:80,2222:22   多条用逗号分隔
 ```
 
 每个容器在 nat 表里有一条**独立链**，名字是 `WM4` + 容器名 sha256 的前 8 位
@@ -266,10 +266,10 @@ lxc-cgroup -n <容器> cpu.max           # CPU（"50000 100000" = 0.5 核）
 容器名可能更长，直接用名字会失败。
 
 ```bash
-# 等价于面板里填 8080:80
+# 等价于面板里填 18080:80
 iptables -t nat -N WM4a1b2c3d4
-iptables -t nat -A WM4a1b2c3d4 -p tcp --dport 8080 -j DNAT --to-destination 10.99.0.2:80
-iptables -t nat -A WM4a1b2c3d4 -p udp --dport 8080 -j DNAT --to-destination 10.99.0.2:80
+iptables -t nat -A WM4a1b2c3d4 -p tcp --dport 18080 -j DNAT --to-destination 10.99.0.2:80
+iptables -t nat -A WM4a1b2c3d4 -p udp --dport 18080 -j DNAT --to-destination 10.99.0.2:80
 iptables -t nat -A PREROUTING -j WM4a1b2c3d4
 ```
 
@@ -283,8 +283,9 @@ iptables -t nat -A PREROUTING -j WM4a1b2c3d4
 
 > ⚠️ 和带宽限制一样：绕过面板手动 `lxc-start` 不会重挂 NAT4 规则，用面板或 `webmgr boot` 启动。
 
-> ⚠️ 端口映射是把宿主端口**独占**出去的。填了 22 就会和宿主自己的 SSH 冲突 —— 宿主已占用时
-> iptables 不会报错，但访问会落到宿主而不是容器，选端口时避开 22/80/443 等已有服务。
+> ⚠️ 端口映射会**抢走**宿主该端口。DNAT 在 `PREROUTING` 先命中，宿主的入向流量会被整体改指向容器，
+> 宿主自己的服务反而收不到请求。最典型的是**映射 22 会导致你无法再新建 SSH 连接登录宿主**
+> （已有会话还在，但一旦断开就进不来）。映射前先确认该端口宿主没在用，避开 22/80/443/8099。
 
 ### 从宿主机自己访问不通（正常现象）
 
@@ -622,7 +623,7 @@ git push
 ├── ssh.go             容器内 openssh 安装/启停
 ├── term.go            WebSSH（手写 WebSocket + pty）
 ├── netlimit.go        带宽限制（tc 挂宿主 veth）
-├── nat4.go           NAT4 出口与端口映射（iptables）
+├── nat4.go            NAT4 出口与端口映射（iptables）
 ├── setup.go           setup / service 子命令
 ├── boot.go            开机自启
 ├── indexcache.go      首页 gzip + ETag
