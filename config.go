@@ -30,6 +30,9 @@ type ctrConfig struct {
 	CPUPct     int      `json:"cpu_pct"`     // CPU 限制，100 = 1 核，0 = 不限
 	NetTxKbps  int      `json:"net_tx_kbps"` // 上行限速 kbit/s，0 = 不限
 	NetRxKbps  int      `json:"net_rx_kbps"` // 下行限速 kbit/s，0 = 不限
+	Nat4       bool     `json:"nat4"`        // 是否启用 IPv4 出口
+	Nat4Ports  string   `json:"nat4_ports"`  // 端口映射，如 "8080:80"
+	IPv4       string   `json:"ipv4"`        // 分到的内网 IPv4
 	ConfigPath string   `json:"config_path"`
 }
 
@@ -39,6 +42,8 @@ var (
 	reAuto   = regexp.MustCompile(`(?m)^\s*lxc\.start\.auto\s*=\s*(\d+)\s*$`)
 	reSwap   = regexp.MustCompile(`(?m)^\s*lxc\.cgroup2\.memory\.swap\.max\s*=\s*(\d+)\s*$`)
 	reCPU    = regexp.MustCompile(`(?m)^\s*lxc\.cgroup2\.cpu\.max\s*=\s*(.+?)\s*$`)
+	// 匹配 ipv6.gateway 整行，用于在它后面插入 ipv4 段
+	reV6GW = regexp.MustCompile(`(?m)^(lxc\.net\.0\.ipv6\.gateway\s*=\s*\S+?)\s*$`)
 )
 
 func readCtrConfig(name string) ctrConfig {
@@ -77,6 +82,9 @@ func readCtrConfig(name string) ctrConfig {
 		}
 	}
 	c.NetTxKbps, c.NetRxKbps = netLimitOf(name)
+	c.Nat4 = nat4Enabled(name)
+	c.Nat4Ports = nat4PortsOf(name)
+	c.IPv4 = nat4IPv4Of(name)
 	c.IPv6 = configIPv6(name)
 	c.State = "STOPPED"
 	if st := runShort(3*time.Second, "lxc-info", "-n", name, "-sH"); st != "" {
@@ -162,6 +170,8 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		CPUPct    *int   `json:"cpu_pct"`
 		NetTxKbps *int   `json:"net_tx_kbps"`
 		NetRxKbps *int   `json:"net_rx_kbps"`
+		Nat4      *bool  `json:"nat4"`
+		Nat4Ports *string `json:"nat4_ports"`
 	}
 	if err := json.Unmarshal(bodyBytes, &req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -210,6 +220,18 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 	if req.NetRxKbps != nil {
 		rxNet = *req.NetRxKbps
 	}
+	nat4On := cur.Nat4
+	if req.Nat4 != nil {
+		nat4On = *req.Nat4
+	}
+	nat4Ports := cur.Nat4Ports
+	if req.Nat4Ports != nil {
+		nat4Ports = strings.TrimSpace(*req.Nat4Ports)
+	}
+	// 填了端口映射就默认开启，省得用户还要单独勾一次
+	if nat4Ports != "" && req.Nat4 == nil {
+		nat4On = true
+	}
 
 	// ---- 校验 ----
 	if memMB < 32 || memMB > 1024 {
@@ -249,6 +271,24 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 	if (txNet > 0 || rxNet > 0) && !netLimitAvailable() {
 		fail(400, "系统缺少 tc 命令，无法做带宽限制（apt install iproute2）")
 		return
+	}
+	if _, err := parseNat4Ports(nat4Ports); err != nil {
+		fail(400, "端口映射无效："+err.Error())
+		return
+	}
+	ipv4 := cur.IPv4
+	if nat4On && !nat4Available() {
+		fail(400, "系统缺少 iptables，无法启用 NAT4（apt install iptables）")
+		return
+	}
+	// 首次开启：从地址池分配一个 IPv4 并写进容器配置（需重启才能生效）
+	if nat4On && ipv4 == "" {
+		a, err := nat4AllocAddr(name)
+		if err != nil {
+			fail(400, "NAT4 地址分配失败："+err.Error())
+			return
+		}
+		ipv4 = a
 	}
 	if diskMB < cur.DiskMB {
 		fail(400, "磁盘只支持扩容，不支持缩小（当前 "+strconv.Itoa(cur.DiskMB)+" MB）")
@@ -295,6 +335,16 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		cpuStr = fmt.Sprintf("%d 100000", cpuPct*1000)
 	}
 	txt = setConfLine(txt, reCPU, "lxc.cgroup2.cpu.max", cpuStr)
+	// NAT4：把 IPv4 地址写进容器配置。lxc.net.0.ipv4.* 必须紧跟在 ipv6 段之后，
+	// 否则 LXC 会报网络段顺序错误，所以用 replace 在原位插入。
+	if nat4On && ipv4 != "" && !strings.Contains(txt, "lxc.net.0.ipv4.address") {
+		ins := "lxc.net.0.ipv4.address = " + ipv4 + "/24\nlxc.net.0.ipv4.gateway = " + nat4Gateway
+		if reV6GW.MatchString(txt) {
+			txt = reV6GW.ReplaceAllString(txt, "${1}\n"+ins)
+		} else {
+			txt = strings.TrimRight(txt, "\n") + "\n" + ins + "\n"
+		}
+	}
 	autoVal := "0"
 	if autoOn {
 		autoVal = "1"
@@ -388,6 +438,28 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if e := saveNetLimit(name, txNet, rxNet); e != nil {
 			changes = append(changes, "带宽设置未持久化: "+e.Error())
+		}
+	}
+
+	// ---- NAT4 ----
+	// 运行中且已有地址 → 立即重挂规则；刚分配地址的容器要重启才拿得到 IPv4
+	if nat4On || nat4Ports != "" {
+		if e := metaSet(name, nat4PortsKey, nat4Ports); e != nil {
+			changes = append(changes, "端口映射未持久化: "+e.Error())
+		}
+	}
+	if nat4On != cur.Nat4 || nat4Ports != cur.Nat4Ports {
+		if e := metaSet(name, nat4MetaKey, map[bool]string{true: "1", false: "0"}[nat4On]); e != nil {
+			changes = append(changes, "NAT4 设置未持久化: "+e.Error())
+		}
+		msg, err := applyNat4(name, nat4On)
+		if err != nil {
+			changes = append(changes, "NAT4 应用失败: "+err.Error())
+		} else {
+			changes = append(changes, msg)
+			if nat4On && cur.IPv4 == "" {
+				changes = append(changes, "已分配 IPv4 "+ipv4+"，重启容器后生效")
+			}
 		}
 	}
 

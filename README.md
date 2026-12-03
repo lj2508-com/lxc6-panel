@@ -47,6 +47,7 @@ ip -6 route | grep -q "dev eth0 proto kernel" && echo "A 类：需要插件" || 
 - **插件化网络**：IPv6 打通方式做成插件，换服务商不用改代码
 - **完整生命周期**：创建 → 改配置 → 启停 → 删除
 - **资源限制可调**：内存、**虚拟内存（swap）**、**CPU 配额**、**上下行带宽**，创建时设定，运行时也能改（前两项热生效）
+- **NAT4 可选**：纯 IPv6 容器按需加一条 IPv4 通道（私有 `10.99.0.0/24` + `MASQUERADE` 出口），支持宿主端口 DNAT 映射（`8080:80`、`2222:22/tcp`），默认关闭
 - **CLI 与 Web 双入口**：共用同一插件与配置，状态一致
 - **轻量监控**：CPU/内存/磁盘/负载/服务状态/网络，采集耗时 ~0ms（缓存命中）
 - **加载快**：首页 gzip 压缩（~431 KB → ~100 KB）+ ETag，二次打开直接 304
@@ -219,6 +220,91 @@ tc filter replace dev <veth> parent ffff: protocol all u32 match u32 0 0 \
 lxc-cgroup -n <容器> memory.max        # 内存
 lxc-cgroup -n <容器> memory.swap.max   # 虚拟内存
 lxc-cgroup -n <容器> cpu.max           # CPU（"50000 100000" = 0.5 核）
+```
+
+---
+
+## NAT4（给容器一条 IPv4 通道）
+
+容器本身是**纯 IPv6** 的。有些软件（Docker Hub、部分 apt 源、某些 API）只认 IPv4，
+或者你想让容器里的 Web 服务能被还没上 IPv6 的人访问 —— 这时可以按需给容器加一条 IPv4 通道。
+
+**默认关闭**：没有 IPv4 就没有 IPv4 攻击面。需要时在创建或编辑里勾一下即可。
+
+### 它是怎么工作的
+
+宿主在 `lxcbr6` 上加一个私有网关，容器在私有网段里拿一个 IPv4，出网走 `MASQUERADE`：
+
+```
+容器 10.99.0.x  ──┐
+                  ├─ lxcbr6 (10.99.0.1/24) ── MASQUERADE ── eth0 (公网 IPv4)
+其他容器 10.99.0.y ┘
+```
+
+| 项 | 值 |
+|---|---|
+| 私有网段 | `10.99.0.0/24` |
+| 网桥网关 | `10.99.0.1/24`，加在 `lxcbr6` 上 |
+| 地址池 | `10.99.0.2` – `10.99.0.254`，面板自动挑空闲的 |
+| 容器侧 | `lxc.net.0.ipv4.address = 10.99.0.x/24` 和 `lxc.net.0.ipv4.gateway = 10.99.0.1` |
+| 出口 | `iptables -t nat -A POSTROUTING -s 10.99.0.0/24 ! -d 10.99.0.0/24 -j MASQUERADE` |
+| 转发 | `FORWARD -i lxcbr6 -j ACCEPT` 和 `FORWARD -o lxcbr6 -d 10.99.0.0/24 -j ACCEPT` |
+
+### 端口映射（外网 → 容器）
+
+只有出口的话，容器能出去但外面进不来。需要对外提供服务时填端口映射：
+
+```
+8080:80            宿主 8080 → 容器 80（tcp + udp 都映射）
+2222:22/tcp        只映射 tcp
+5353:53/udp        只映射 udp
+8080:80,2222:22    多条用逗号分隔
+```
+
+每个容器在 nat 表里有一条**独立链**，名字是 `WM4` + 容器名 sha256 的前 8 位
+（比如 `WM4a1b2c3d4`）。这样做是因为 iptables 链名上限只有 28 字符，
+容器名可能更长，直接用名字会失败。
+
+```bash
+# 等价于面板里填 8080:80
+iptables -t nat -N WM4a1b2c3d4
+iptables -t nat -A WM4a1b2c3d4 -p tcp --dport 8080 -j DNAT --to-destination 10.99.0.2:80
+iptables -t nat -A WM4a1b2c3d4 -p udp --dport 8080 -j DNAT --to-destination 10.99.0.2:80
+iptables -t nat -A PREROUTING -j WM4a1b2c3d4
+```
+
+### 生命周期
+
+- **首次开启**：面板从地址池分配 IPv4 写进容器配置，**需要重启容器**才拿得到地址
+- **之后调整端口**：iptables 规则立即重建，不用重启（容器已经在私有网段里了）
+- **容器启动时**：由启动流程按 `webmgr.meta` 里的记录自动重挂规则
+  （iptables 规则不持久化，重启宿主会丢，所以每次启动都重建一遍）
+- **删除容器时**：自动摘掉跳转、清空并删除它的链，不会留垃圾规则
+
+> ⚠️ 和带宽限制一样：绕过面板手动 `lxc-start` 不会重挂 NAT4 规则，用面板或 `webmgr boot` 启动。
+
+> ⚠️ 端口映射是把宿主端口**独占**出去的。填了 22 就会和宿主自己的 SSH 冲突 —— 宿主已占用时
+> iptables 不会报错，但访问会落到宿主而不是容器，选端口时避开 22/80/443 等已有服务。
+
+### 依赖
+
+需要宿主有 `iptables` 和 `net.ipv4.ip_forward = 1`（面板会自动写这个 sysctl）：
+
+```bash
+apt install -y iptables
+sysctl -w net.ipv4.ip_forward=1
+```
+
+没有 iptables 时，创建/编辑里勾 NAT4 会被直接拒绝并提示，不会留下半配置状态。
+
+### 手工排查
+
+```bash
+ip -4 addr show lxcbr6                                  # 应该有 10.99.0.1/24
+iptables -t nat -S | grep -E 'WM4|MASQUERADE'           # 出口与各容器的链
+iptables -t nat -S WM4xxxxxxxx                           # 某个容器的 DNAT 规则
+lxc-attach -n <容器> -- ip -4 addr show                  # 容器里应该有 10.99.0.x
+lxc-attach -n <容器> -- wget -qO- http://api.ipify.org   # 拿到公网 IPv4 就说明出口通了
 ```
 
 ---
@@ -510,8 +596,10 @@ git push
 ├── ssh.go             容器内 openssh 安装/启停
 ├── term.go            WebSSH（手写 WebSocket + pty）
 ├── netlimit.go        带宽限制（tc 挂宿主 veth）
+├── nat4.go           NAT4 出口与端口映射（iptables）
 ├── setup.go           setup / service 子命令
 ├── boot.go            开机自启
+├── indexcache.go      首页 gzip + ETag
 ├── web/index.html     前端（内嵌，含主题/双语/xterm）
 ├── plugins/ndp-proxy  网络插件示例
 ├── cli/lxc6.sh        Bash CLI

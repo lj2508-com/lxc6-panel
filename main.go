@@ -696,6 +696,7 @@ type actionReq struct {
 // 同时把保存的带宽限制重新挂上——它不依赖插件，所以放在最前面。
 func ensureNetRegistered(name string) {
 	reapplyNetLimit(name)
+	reapplyNat4(name)
 
 	if !pluginConfigured() || !cfg.PluginEnable {
 		return

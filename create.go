@@ -35,6 +35,8 @@ type createReq struct {
 	CPUPct   int    `json:"cpu_pct"`   // CPU 限制，100 = 1 核，0 = 不限
 	NetTxKbps int   `json:"net_tx_kbps"` // 上行限速 kbit/s，0 = 不限
 	NetRxKbps int   `json:"net_rx_kbps"` // 下行限速 kbit/s，0 = 不限
+	Nat4      bool   `json:"nat4"`        // 是否给容器一条 IPv4 通道（NAT）
+	Nat4Ports string `json:"nat4_ports"`  // 端口映射，如 "8080:80,2222:22/tcp"
 	DiskMB   int    `json:"disk_mb"`   // 磁盘上限
 	Start    bool   `json:"start"`     // 创建后是否启动
 	Autostart bool  `json:"autostart"` // 是否开机自启
@@ -254,6 +256,25 @@ func handleCreate(w http.ResponseWriter, r *http.Request) {
 		fail(400, "系统缺少 tc 命令，无法做带宽限制（apt install iproute2）")
 		return
 	}
+	// NAT4：可选，给了端口映射就说明想要 IPv4 入口，自动开
+	req.Nat4Ports = strings.TrimSpace(req.Nat4Ports)
+	if req.Nat4Ports != "" {
+		req.Nat4 = true
+	}
+	var nat4PortList []nat4Port
+	if req.Nat4 {
+		if !nat4Available() {
+			fail(400, "系统缺少 iptables，无法启用 NAT4")
+			return
+		}
+		pl, err := parseNat4Ports(req.Nat4Ports)
+		if err != nil {
+			fail(400, "端口映射有误: "+err.Error())
+			return
+		}
+		nat4PortList = pl
+		_ = nat4PortList
+	}
 	if req.DiskMB <= 0 {
 		req.DiskMB = 500
 	}
@@ -384,6 +405,18 @@ func handleCreate(w http.ResponseWriter, r *http.Request) {
 	if req.CPUPct > 0 {
 		cpuMax = fmt.Sprintf("%d 100000", req.CPUPct*1000)
 	}
+	// NAT4：分配私有 IPv4 并写进网络配置
+	nat4Addr := ""
+	netExtra := ""
+	if req.Nat4 {
+		a, err := nat4AllocAddr(req.Name)
+		if err != nil {
+			fail(409, err.Error())
+			return
+		}
+		nat4Addr = a
+		netExtra = fmt.Sprintf("lxc.net.0.ipv4.address = %s/24\nlxc.net.0.ipv4.gateway = %s\n", a, nat4Gateway)
+	}
 	cfgTxt := strings.NewReplacer(
 		"BRIDGE_NAME", cfg.Bridge,
 		"GW_ADDR", cfg.ContainerGW,
@@ -398,15 +431,21 @@ lxc.net.0.link = BRIDGE_NAME
 lxc.net.0.flags = up
 lxc.net.0.ipv6.address = %s/128
 lxc.net.0.ipv6.gateway = GW_ADDR
-lxc.cgroup2.memory.max = %d
+%slxc.cgroup2.memory.max = %d
 lxc.cgroup2.memory.swap.max = %d
 lxc.cgroup2.cpu.max = %s
 lxc.cgroup2.pids.max = 512
 lxc.start.auto = %d
-`, req.Name, raw, addr, req.MemMB*1024*1024, swapBytes, cpuMax, autostart))
+`, req.Name, raw, addr, netExtra, req.MemMB*1024*1024, swapBytes, cpuMax, autostart))
 	if err := os.WriteFile(filepath.Join(dir, "config"), []byte(cfgTxt), 0644); err != nil {
 		fail(500, "写配置失败: "+err.Error())
 		return
+	}
+
+	// 6.5) NAT4 元数据先落盘（容器未启动时也要记住，启动流程会按它挂规则）
+	if req.Nat4 {
+		_ = metaSet(req.Name, nat4MetaKey, "1")
+		_ = metaSet(req.Name, nat4PortsKey, req.Nat4Ports)
 	}
 
 	// 7) 交给网络插件注册地址（未配置插件时跳过）
@@ -427,6 +466,16 @@ lxc.start.auto = %d
 		if st := runShort(3*time.Second, "lxc-info", "-n", req.Name, "-sH"); st != "RUNNING" {
 			fail(500, "容器创建成功但启动失败: "+out)
 			return
+		}
+
+		// NAT4：IPv4 出口 + 端口映射
+		if req.Nat4 {
+			steps = append(steps, "配置 NAT4（IPv4 通道）")
+			if msg, err := applyNat4(req.Name, true); err != nil {
+				steps = append(steps, "NAT4 失败: "+err.Error())
+			} else {
+				steps = append(steps, msg)
+			}
 		}
 
 		// 带宽限制（tc 挂在宿主侧 veth 上）
@@ -489,6 +538,13 @@ lxc.start.auto = %d
 	}
 	if req.NetTxKbps > 0 || req.NetRxKbps > 0 {
 		msg += fmt.Sprintf("，带宽 上行 %d / 下行 %d kbit/s", req.NetTxKbps, req.NetRxKbps)
+	}
+	if req.Nat4 && nat4Addr != "" {
+		if req.Nat4Ports != "" {
+			msg += fmt.Sprintf("，NAT4 地址 %s（端口映射 %s）", nat4Addr, req.Nat4Ports)
+		} else {
+			msg += fmt.Sprintf("，NAT4 地址 %s（仅出口）", nat4Addr)
+		}
 	}
 	if req.Start {
 		msg += "，已启动"

@@ -90,6 +90,10 @@ func handleDelete(w http.ResponseWriter, r *http.Request) {
 		runShort(10*time.Second, "systemctl", "daemon-reload")
 	}
 
+	// 2.5) 摘掉 NAT4 端口映射与跳转
+	steps = append(steps, "清理 NAT4 规则")
+	nat4Cleanup(name)
+
 	// 3) 网络插件注销地址
 	if pluginConfigured() && cfg.PluginEnable {
 		steps = append(steps, "网络插件注销地址")

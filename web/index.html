@@ -1006,6 +1006,14 @@ tr.flash td{animation:okFlash .9s ease-out}
         </div>
       </div>
       <div class="field">
+        <label class="check"><input type="checkbox" id="fNat4"><span>启用 NAT4（分配内网 IPv4，可访问 IPv4 网络）</span></label>
+      </div>
+      <div class="field">
+        <label>端口映射（可选）</label>
+        <input id="fNat4Ports" type="text" placeholder="8080:80, 2222:22/tcp">
+        <div class="hint">格式 宿主端口:容器端口[/tcp|/udp]，多个用逗号分隔；填了就自动开启 NAT4</div>
+      </div>
+      <div class="field">
         <label class="check"><input type="checkbox" id="fStart" checked><span>创建后立即启动</span></label>
         <label class="check"><input type="checkbox" id="fAuto"><span>设为开机自启</span></label>
           <label class="check"><input type="checkbox" id="fPass" checked><span>生成 root 登录密码（可在详情里查看/复制）</span></label>
@@ -1076,6 +1084,16 @@ tr.flash td{animation:okFlash .9s ease-out}
           <input id="eNetRx" type="number" min="0" max="1000000">
           <div class="hint">0 = 不限；运行中即时生效</div>
         </div>
+      </div>
+
+      <div class="field">
+        <label class="check"><input type="checkbox" id="eNat4"><span>启用 NAT4（分配内网 IPv4，可访问 IPv4 网络）</span></label>
+        <div class="hint" id="eNat4Hint"></div>
+      </div>
+      <div class="field">
+        <label>端口映射（可选）</label>
+        <input id="eNat4Ports" type="text" placeholder="8080:80, 2222:22/tcp">
+        <div class="hint">格式 宿主端口:容器端口[/tcp|/udp]；运行中即时生效</div>
       </div>
 
       <div class="field">
@@ -1491,6 +1509,8 @@ async function submitCreate(){
     cpu_pct: parseInt($('fCpu').value,10) || 0,
     net_tx_kbps: parseInt($('fNetTx').value,10) || 0,
     net_rx_kbps: parseInt($('fNetRx').value,10) || 0,
+    nat4: $('fNat4').checked || ($('fNat4Ports').value.trim() !== ''),
+    nat4_ports: $('fNat4Ports').value.trim(),
     start, autostart:auto, set_password:$('fPass').checked, ssh:$('fSsh').checked})
     });
     const d = await r.json();
@@ -2003,6 +2023,11 @@ async function openEdit(name){
   $('eCpu').value = c.cpu_pct || 0;
   $('eNetTx').value = c.net_tx_kbps || 0;
   $('eNetRx').value = c.net_rx_kbps || 0;
+  $('eNat4').checked = !!c.nat4;
+  $('eNat4Ports').value = c.nat4_ports || '';
+  $('eNat4Hint').textContent = c.ipv4
+    ? ('IPv4 地址：' + c.ipv4 + '（网关 10.99.0.1）')
+    : '尚未分配 IPv4 地址，开启后保存并重启容器生效';
   $('eDisk').value = c.disk_mb || 500;
     $('eDisk').min = c.disk_mb || 500;
     $('eAuto').checked = !!c.autostart;
@@ -2043,6 +2068,8 @@ async function submitEdit(){
       cpu_pct: parseInt($('eCpu').value,10) || 0,
       net_tx_kbps: parseInt($('eNetTx').value,10) || 0,
       net_rx_kbps: parseInt($('eNetRx').value,10) || 0,
+      nat4: $('eNat4').checked || ($('eNat4Ports').value.trim() !== ''),
+      nat4_ports: $('eNat4Ports').value.trim(),
       autostart:auto})
     });
     const d = await r.json();
