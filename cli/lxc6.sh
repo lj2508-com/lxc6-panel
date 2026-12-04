@@ -482,7 +482,7 @@ cmd_new(){
   echo "$name" > "$rootfs/etc/hostname"
   printf '127.0.0.1 localhost\n::1 localhost\n%s %s\n' "$addr" "$name" > "$rootfs/etc/hosts"
   printf 'auto lo\niface lo inet loopback\n\nauto eth0\niface eth0 inet manual\n' > "$rootfs/etc/network/interfaces"
-  printf 'nameserver 2606:4700:4700::1111\nnameserver 2001:4860:4860::8888\n' > "$rootfs/etc/resolv.conf"
+  printf 'nameserver 2606:4700:4700::1111\nnameserver 2001:4860:4860::8888\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$rootfs/etc/resolv.conf"
   umount "$rootfs" || warn "卸载失败，容器可能无法启动"
 
   info "4/6 生成 LXC 配置"

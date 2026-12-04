@@ -27,7 +27,8 @@ type DepItem struct {
 
 // SetupStatus 向导首屏所需状态
 type SetupStatus struct {
-	Initialized      bool      `json:"initialized"`
+	Initialized      bool      `json:"initialized"` // 已配置完成（有 TOKEN 或插件），与 cfgInitialized 一致
+	ConfExists       bool      `json:"conf_exists"` // 配置文件是否存在（可能只是启动时自动生成的空壳）
 	IsRoot           bool      `json:"is_root"`
 	OS               string    `json:"os"`
 	Hostname         string    `json:"hostname"`
@@ -130,10 +131,13 @@ func buildSetupStatus() SetupStatus {
 	st.Hostname, _ = os.Hostname()
 	st.OS = parseKeyVals(readFile("/etc/os-release"))
 
-	// 是否已初始化：配置文件存在且有 TOKEN 或 插件配置
+	// 是否已配置完成：必须是「配置文件存在且设置了 TOKEN 或 插件」。
+	// 注意不能用「文件是否存在」来判断：面板启动时会自动生成一份空配置
+	// （TOKEN 为空），若只看文件存在，新装机器会一上来就显示「已初始化」。
 	if _, err := os.Stat(*confPath); err == nil {
-		st.Initialized = true
+		st.ConfExists = true
 	}
+	st.Initialized = cfgInitialized()
 
 	// 依赖
 	type dep struct{ name, bin, hint string }
@@ -198,6 +202,11 @@ func buildSetupStatus() SetupStatus {
 	if st.SuggestPlugin && !st.PluginConfigured {
 		st.Warnings = append(st.Warnings,
 			"检测到 IPv6 为「逐地址 NDP 解析」模式，建议启用网络插件，否则容器可能无法与外界通信")
+	}
+	// 需要插件但一个候选都没有：容器会连 DNS 都解析不了，必须说清楚
+	if needPlugin() && !st.PluginConfigured && len(st.Candidates) == 0 {
+		st.Warnings = append(st.Warnings,
+			"未找到网络插件：容器只有 IPv6 DNS，因此域名解析会失败。请先安装 plugins/ndp-proxy 再初始化")
 	}
 	if !st.PrefixDetected {
 		st.Warnings = append(st.Warnings, "未检测到全局 IPv6 地址，容器将无法分配公网 IPv6")
@@ -267,6 +276,23 @@ func handleSetupApply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// ---- 校验 ----
+	// 必填项：否则一个空的 {} 也会被当成有效初始化请求，
+	// 而初始化接口在未配置状态下是不鉴权的，谁先到谁就能把面板初始化掉。
+	if strings.TrimSpace(req.Listen) == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		resp(false, "监听地址不能为空，例如 0.0.0.0:8099", nil)
+		return
+	}
+	if strings.TrimSpace(req.Bridge) == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		resp(false, "容器网桥名不能为空，例如 lxcbr6", nil)
+		return
+	}
+	if strings.TrimSpace(req.Gateway) == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		resp(false, "容器网关不能为空，例如 fe80::1", nil)
+		return
+	}
 	if strings.TrimSpace(req.Listen) != "" && !strings.Contains(req.Listen, ":") {
 		w.WriteHeader(http.StatusBadRequest)
 		resp(false, "监听地址格式应为 IP:端口，例如 0.0.0.0:8099", nil)

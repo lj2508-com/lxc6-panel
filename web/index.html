@@ -2308,7 +2308,7 @@ function wizRender() {
     const env = [
       ['操作系统', st.os || '-'],
       ['主机名', st.hostname || '-'],
-      ['配置文件', st.conf_path + (st.initialized ? '（已存在）' : '（待创建）')],
+      ['配置文件', st.conf_path + (st.conf_exists ? '（已存在）' : '（待创建）')],
     ];
     wizEl('wizEnv').innerHTML = env.map(([k, v]) =>
       `<div class="kv"><span class="k">${wizEsc(k)}</span><span class="v">${wizEsc(v)}</span></div>`

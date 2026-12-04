@@ -230,6 +230,10 @@ func ensureTemplateFile() error {
 	return nil
 }
 
+// bootUnitPath 开机自启单元：调用 webmgr boot，按 lxc.start.auto 拉起容器。
+// 之前只装了 webmgr.service，导致「设为开机自启」的容器重启后并不会启动。
+const bootUnitPath = "/etc/systemd/system/webmgr-boot.service"
+
 func installService() error {
 	exe, err := os.Executable()
 	if err != nil {
@@ -253,18 +257,42 @@ WantedBy=multi-user.target
 	if err := os.WriteFile(unitPath, []byte(unit), 0644); err != nil {
 		return err
 	}
+	// 开机自启：一次性任务，等 lxc 服务就绪后启动所有 start.auto=1 的容器
+	bootUnit := fmt.Sprintf(`[Unit]
+Description=webmgr - start autostart containers
+After=network-online.target lxc.service
+Wants=network-online.target
+ConditionPathExists=%s
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=%s -conf %s boot --quiet
+
+[Install]
+WantedBy=multi-user.target
+`, *confPath, exe, *confPath)
+	if err := os.WriteFile(bootUnitPath, []byte(bootUnit), 0644); err != nil {
+		return err
+	}
 	execQuiet("systemctl", "daemon-reload")
 	execQuiet("systemctl", "enable", "--now", "webmgr.service")
 	execQuiet("systemctl", "restart", "webmgr.service")
+	execQuiet("systemctl", "enable", "webmgr-boot.service")
 	return nil
 }
 
 func removeService() error {
+	execQuiet("systemctl", "disable", "--now", "webmgr-boot.service")
+	if err := os.Remove(bootUnitPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	execQuiet("systemctl", "disable", "--now", "webmgr.service")
 	if err := os.Remove(unitPath); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	execQuiet("systemctl", "daemon-reload")
+	execQuiet("systemctl", "reset-failed")
 	return nil
 }
 

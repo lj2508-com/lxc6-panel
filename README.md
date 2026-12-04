@@ -629,6 +629,29 @@ git push
 
 ---
 
+## 卸载
+
+```bash
+webmgr service remove      # 停服务并删除 webmgr.service + webmgr-boot.service
+rm -f /usr/local/bin/webmgr
+rm -f /etc/webmgr.conf
+rm -rf /var/lib/webmgr            # 备份导出目录
+rm -rf /usr/local/lib/webmgr      # 插件目录
+```
+
+**以下不会被自动删除**，按需自行处理：
+
+| 内容 | 说明 |
+|---|---|
+| `/var/lib/lxc/<容器>` | 容器数据；要删先用面板或 `lxc-destroy` 逐个销毁 |
+| 网桥 `lxcbr6` | 仍有容器在用时不要删；确认无容器后 `ip link del lxcbr6` |
+| `ip6tables` 的 FORWARD 规则 | `ip6tables -D FORWARD -i lxcbr6 -j ACCEPT`（进、出各一条） |
+| `/etc/sysctl.d/99-webmgr-ipv6.conf` | IPv6 转发持久化配置 |
+| `/etc/ndp-responder.conf` 与 `ndp-responder.service` | 属于网络插件，由插件自己管理 |
+| `lxcbr0` / `lxc-net.service` | 属于 LXC 自身，与本项目无关，删了也会被 LXC 重建 |
+
+---
+
 ## 目录结构
 
 ```

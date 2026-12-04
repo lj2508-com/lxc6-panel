@@ -365,8 +365,12 @@ func handleCreate(w http.ResponseWriter, r *http.Request) {
 		[]byte("127.0.0.1 localhost\n::1 localhost\n"+addr+" "+req.Name+"\n"), 0644)
 	_ = os.WriteFile(filepath.Join(rootfs, "etc/network/interfaces"),
 		[]byte("auto lo\niface lo inet loopback\n\nauto eth0\niface eth0 inet manual\n"), 0644)
+	// DNS：IPv6 优先，同时给出 IPv4 兜底。
+	// 在「逐地址 NDP」型服务商上若没启用插件，容器 IPv6 出不去，
+	// 此时只有 IPv6 DNS 会让容器内所有域名解析直接失败（连 apk 都装不了）。
 	_ = os.WriteFile(filepath.Join(rootfs, "etc/resolv.conf"),
-		[]byte("nameserver 2606:4700:4700::1111\nnameserver 2001:4860:4860::8888\n"), 0644)
+		[]byte("nameserver 2606:4700:4700::1111\nnameserver 2001:4860:4860::8888\n"+
+			"nameserver 1.1.1.1\nnameserver 8.8.8.8\n"), 0644)
 
 	// 4.5) 设置 root 密码（此时 rootfs 已挂载，直接 chroot 写入）
 	var newPass string

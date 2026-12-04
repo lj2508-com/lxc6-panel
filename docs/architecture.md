@@ -110,7 +110,7 @@ $ webmgr        # 面板 /api/plugin 返回同样的字符串
 ## 开机自启链路
 
 ```
-systemd → webmgr-boot.service → `webmgr boot`
+systemd → webmgr-boot.service（`webmgr service install` 时创建）→ `webmgr boot`
                                     ↓
                         读每个容器 config 的 lxc.start.auto
                                     ↓

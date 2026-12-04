@@ -72,6 +72,13 @@ func handleDelete(w http.ResponseWriter, r *http.Request) {
 
 	ips := configIPv6(name)
 
+	// 0) 先记下宿主侧 veth 名：容器停掉后就查不到了，
+	// 而有的环境下 lxc-destroy 不会回收对端 veth，会留下悬空网卡。
+	veth := ""
+	if runShort(3*time.Second, "lxc-info", "-n", name, "-sH") == "RUNNING" {
+		veth = hostVeth(name)
+	}
+
 	// 1) 停止
 	steps = append(steps, "停止容器")
 	if st := runShort(3*time.Second, "lxc-info", "-n", name, "-sH"); st == "RUNNING" {
@@ -133,6 +140,24 @@ func handleDelete(w http.ResponseWriter, r *http.Request) {
 		if err := os.RemoveAll(dir); err != nil {
 			fail(500, fmt.Sprintf("销毁失败（目录仍存在）: %v；lxc-destroy 输出: %s", err, out))
 			return
+		}
+	}
+
+	// 6.5) 清理悬空 veth（lxc-destroy 偶尔不会回收对端网卡）
+	// 安全约束：只删「名字是 veth*」且「挂在我们的网桥上（或已无主）」的网卡。
+	// 绝不能碰 Docker 等其他程序的 veth——误删会导致对方容器断网。
+	if veth != "" && strings.HasPrefix(veth, "veth") {
+		if _, err := os.Stat("/sys/class/net/" + veth); err == nil {
+			master := strings.TrimSpace(runShort(5*time.Second, "sh", "-c",
+				"cat /sys/class/net/"+veth+"/master/uevent 2>/dev/null | sed -n 's/^INTERFACE=//p'"))
+			if master == "" || master == cfg.Bridge {
+				runShort(5*time.Second, "ip", "link", "delete", veth)
+				if _, err := os.Stat("/sys/class/net/" + veth); err != nil {
+					steps = append(steps, "清理悬空网卡 "+veth)
+				}
+			} else {
+				steps = append(steps, "保留网卡 "+veth+"（属于 "+master+"，不动）")
+			}
 		}
 	}
 

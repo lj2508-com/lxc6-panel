@@ -105,6 +105,7 @@ B 类场景下内核 proxy_ndp 通常即可工作，`NETWORK_PLUGIN` 留空。
 
 ```bash
 webmgr boot              # 手动触发容器自启（开机由 webmgr-boot.service 调用）
+                         # 该单元由 `webmgr service install` 一并安装并 enable
 systemctl status webmgr
 journalctl -u webmgr -f
 systemctl restart webmgr # 改完配置
@@ -137,7 +138,8 @@ du -h  /var/lib/lxc/<容器名>/rootfs.raw   # 实际占用
 | 删除容器后列表仍有残留 | 老版本缓存竞态，`systemctl restart webmgr` |
 | 磁盘扩容失败 | 需先停止容器；确认装了 `e2fsprogs` |
 | `lxc-autostart -L` 为空但配置是 1 | LXC 兼容问题；用 `webmgr boot` 替代 |
-| 容器重启后没起来 | 检查 `webmgr-boot.service` 是否 enabled；`lxc.start.auto` 是否为 1 |
+| 容器重启后没起来 | `systemctl status webmgr-boot` 是否成功；`lxc.start.auto` 是否为 1；
+  未装服务时用 `webmgr service install`（会同时装 webmgr.service 与 webmgr-boot.service） |
 
 ### 核心诊断命令
 
